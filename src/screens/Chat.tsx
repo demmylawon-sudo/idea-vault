@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, ChevronLeft, Hash, Lock, MessageCircle, Reply, Trash2, X } from 'lucide-react';
-import { deleteMessage, nameOf, sendMessage, useVault } from '../lib/store';
-import type { Message } from '../lib/types';
+import { ArrowUp, ChevronLeft, Hash, Lock, MessageCircle, Mic, Plus, Reply, Smile, Trash2, X } from 'lucide-react';
+import { deleteMessage, nameOf, sendMessage, sendSticker, useVault } from '../lib/store';
+import { draftFrom, type Draft } from '../lib/files';
+import type { Attachment, Message } from '../lib/types';
+import { AttachMenu, Attachments, DraftStrip, msgPreview, PushNudge, Recorder, recordingPossible, StickerImg, StickerTray, Viewer } from './ChatParts';
 import { Avatar, clock, dayLabel, Empty, errText, goBack, Linkify, navigate, timeAgo, toast, useNow } from '../components/ui';
 
 const READ_KEY = 'idea-vault-read';
@@ -63,9 +65,10 @@ export function ChatList() {
           <h1>Between <em>us.</em></h1>
         </div>
       </div>
+      <PushNudge />
       <div className="banner" style={{ marginBottom: 16 }}>
         <Lock size={18} style={{ color: 'var(--accent)', flex: 'none', marginTop: 2 }} />
-        <div className="small">Every message is encrypted on the sender's phone. Only people with the vault passphrase can read them, not the server and not Claude.</div>
+        <div className="small">Every message, photo, file, voice note and sticker is encrypted on the sender's phone. Only people with the vault passphrase can read them, not the server and not Claude.</div>
       </div>
       <div className="list">
         {channels.map((c) => (
@@ -80,7 +83,7 @@ export function ChatList() {
               </div>
               <div className="row between">
                 <div className="small muted ellipsis">
-                  {c.last ? `${c.last.sender === userId ? 'You' : nameOf(c.last.sender, members)}: ${c.last.text}` : 'Say hello'}
+                  {c.last ? `${c.last.sender === userId ? 'You' : nameOf(c.last.sender, members)}: ${msgPreview(c.last)}` : 'Say hello'}
                 </div>
                 {c.unread > 0 && <span className="badge clay" style={{ height: 20 }}>{c.unread}</span>}
               </div>
@@ -101,6 +104,14 @@ export function ChatThread({ channel }: { channel: string }) {
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [picked, setPicked] = useState<Message | null>(null);
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [sending, setSending] = useState<string | null>(null);
+  const [menu, setMenu] = useState(false);
+  const [tray, setTray] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [view, setView] = useState<{ url: string; a: Attachment } | null>(null);
+  const photoRef = useRef<HTMLInputElement>(null);
+  const docRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
@@ -120,20 +131,57 @@ export function ChatThread({ channel }: { channel: string }) {
     ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
   }
 
-  async function send() {
+  async function addFiles(list: File[], asPhoto: boolean) {
+    const out: Draft[] = [];
+    for (const f of list.slice(0, 10)) {
+      try {
+        out.push(await draftFrom(f, asPhoto));
+      } catch (x) {
+        toast(errText(x));
+      }
+    }
+    if (list.length > 10) toast('Up to 10 at a time.');
+    if (out.length) setDrafts((d) => [...d, ...out].slice(0, 10));
+  }
+
+  async function send(extra: Draft[] = []) {
+    if (sending) return;
     const t = text.trim();
-    if (!t) return;
+    const files = [...drafts, ...extra];
+    if (!t && !files.length) return;
     setText('');
+    setDrafts([]);
     const r = replyTo?.id;
     setReplyTo(null);
     requestAnimationFrame(grow);
+    if (files.length) setSending(files.length === 1 ? 'Encrypting and sending' : `Encrypting and sending 1 of ${files.length}`);
     try {
-      await sendMessage(channel, t, r);
+      await sendMessage(channel, t, r, files, (done, total) => total > 1 && done < total && setSending(`Encrypting and sending ${done + 1} of ${total}`));
     } catch (x) {
       setText(t);
+      setDrafts(files.filter((f) => !extra.includes(f)));
+      toast(errText(x));
+    } finally {
+      setSending(null);
+    }
+  }
+
+  async function pickSticker(s: Parameters<typeof sendSticker>[1]) {
+    try {
+      await sendSticker(channel, s);
+    } catch (x) {
       toast(errText(x));
     }
   }
+
+  function onPaste(e: React.ClipboardEvent) {
+    const files = Array.from(e.clipboardData?.files || []).filter((f) => f.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files, true);
+  }
+
+  const canSend = !!text.trim() || drafts.length > 0;
 
   const title = channel === 'general' ? 'Everyone' : entry?.data.title || 'Thread';
   let lastDay = '';
@@ -158,6 +206,7 @@ export function ChatThread({ channel }: { channel: string }) {
           </button>
         )}
       </div>
+      <div className="chat-nudge"><PushNudge /></div>
       <div className="chat-body" ref={bodyRef}>
         {list.length === 0 && (
           <Empty title="No messages yet" icon={<MessageCircle size={26} />}>
@@ -184,17 +233,24 @@ export function ChatThread({ channel }: { channel: string }) {
                   {clock(m.createdAt)}
                 </div>
               )}
-              <div className={`bubble ${mine ? 'me' : 'them'} ${m.broken ? 'broken' : ''}`} onClick={() => setPicked(m)}>
-                {quoted && <div className="reply-quote">{quoted.text.slice(0, 120)}</div>}
-                <Linkify text={m.text} />
-              </div>
+              {m.sticker ? (
+                <div className={`bubble sticker-msg ${mine ? 'me' : 'them'}`} onClick={() => setPicked(m)}>
+                  <StickerImg sticker={m.sticker} />
+                </div>
+              ) : (
+                <div className={`bubble ${mine ? 'me' : 'them'} ${m.broken ? 'broken' : ''} ${m.files?.length ? 'media' : ''}`} onClick={() => setPicked(m)}>
+                  {quoted && <div className={`reply-quote ${m.files?.length ? 'att-text' : ''}`}>{msgPreview(quoted).slice(0, 120)}</div>}
+                  {m.files?.length ? <Attachments files={m.files} onOpenImage={(url, a) => setView({ url, a })} /> : null}
+                  {m.text && (m.files?.length ? <div className="att-text"><Linkify text={m.text} /></div> : <Linkify text={m.text} />)}
+                </div>
+              )}
             </div>
           );
         })}
       </div>
       {picked && (
         <div className="row" style={{ padding: '8px 12px', borderTop: '1px solid var(--line)', background: 'var(--bg-raise)', gap: 8 }}>
-          <span className="small muted grow ellipsis">{picked.text}</span>
+          <span className="small muted grow ellipsis">{msgPreview(picked)}</span>
           <button className="btn secondary sm" onClick={() => { setReplyTo(picked); setPicked(null); taRef.current?.focus(); }}>
             <Reply size={15} /> Reply
           </button>
@@ -211,33 +267,65 @@ export function ChatThread({ channel }: { channel: string }) {
       {replyTo && (
         <div className="row small" style={{ padding: '8px 14px', borderTop: '1px solid var(--line)', background: 'var(--bg-raise)', gap: 8 }}>
           <Reply size={14} style={{ color: 'var(--accent)' }} />
-          <span className="grow ellipsis muted">Replying to {nameOf(replyTo.sender, members)}: {replyTo.text}</span>
+          <span className="grow ellipsis muted">Replying to {nameOf(replyTo.sender, members)}: {msgPreview(replyTo)}</span>
           <button className="icon-btn" style={{ width: 30, height: 30 }} onClick={() => setReplyTo(null)} aria-label="Cancel reply">
             <X size={14} />
           </button>
         </div>
       )}
-      <div className="chat-input">
-        <textarea
-          ref={taRef}
-          rows={1}
-          placeholder="Message"
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            grow();
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) {
-              e.preventDefault();
-              send();
-            }
+      <DraftStrip drafts={drafts} onRemove={(i) => setDrafts((d) => d.filter((_, k) => k !== i))} />
+      {sending && <div className="send-note tiny muted">{sending}</div>}
+      {recording ? (
+        <Recorder
+          onCancel={() => setRecording(false)}
+          onDone={(d) => {
+            setRecording(false);
+            send([d]);
           }}
         />
-        <button className="btn primary" style={{ width: 44, height: 44, padding: 0 }} onClick={send} disabled={!text.trim()} aria-label="Send">
-          <ArrowUp size={20} />
-        </button>
-      </div>
+      ) : (
+        <div className="chat-input">
+          <button className="icon-btn" style={{ width: 44, height: 44 }} onClick={() => setMenu(true)} aria-label="Add a photo, file or sticker">
+            <Plus size={20} />
+          </button>
+          <textarea
+            ref={taRef}
+            rows={1}
+            placeholder="Message"
+            value={text}
+            onPaste={onPaste}
+            onChange={(e) => {
+              setText(e.target.value);
+              grow();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !('ontouchstart' in window)) {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+          {!canSend && (
+            <button className="icon-btn" style={{ width: 44, height: 44 }} onClick={() => setTray(true)} aria-label="Stickers">
+              <Smile size={20} />
+            </button>
+          )}
+          {canSend || !recordingPossible() ? (
+            <button className="btn primary" style={{ width: 44, height: 44, padding: 0 }} onClick={() => send()} disabled={!canSend || !!sending} aria-label="Send">
+              <ArrowUp size={20} />
+            </button>
+          ) : (
+            <button className="btn primary" style={{ width: 44, height: 44, padding: 0 }} onClick={() => setRecording(true)} disabled={!!sending} aria-label="Record a voice note">
+              <Mic size={20} />
+            </button>
+          )}
+        </div>
+      )}
+      <input ref={photoRef} type="file" accept="image/*" multiple hidden onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; addFiles(f, true); }} />
+      <input ref={docRef} type="file" multiple hidden onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; addFiles(f, false); }} />
+      <AttachMenu open={menu} onClose={() => setMenu(false)} onPhotos={() => photoRef.current?.click()} onFiles={() => docRef.current?.click()} onStickers={() => setTray(true)} />
+      <StickerTray open={tray} onClose={() => setTray(false)} onPick={pickSticker} />
+      <Viewer open={view} onClose={() => setView(null)} />
     </div>
   );
 }

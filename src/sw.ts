@@ -23,9 +23,6 @@ self.addEventListener('push', (event) => {
   }
   event.waitUntil(
     (async () => {
-      const clientsList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const focused = clientsList.some((c) => (c as WindowClient).focused);
-      if (focused) return;
       await self.registration.showNotification(data.title || 'Idea Vault', {
         body: data.body || 'Something new in the vault',
         icon: '/icons/icon-192.png',

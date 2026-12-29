@@ -8,14 +8,14 @@ A private Home Screen app for Lawon and Tanaka: store ideas, pick what matters, 
 - **Ideas**: quick capture, search, impact and effort ratings, statuses (new, exploring, parked, dropped). One tap turns an idea into a project.
 - **Building**: every project with its stage, progress, next step, owners and a link to open what you built.
 - **Project page**: progress slider, progress log, notes, links, encrypted photos, and a chat thread for that project.
-- **Chat**: one chat for everyone plus a thread per project. Replies, unread dots, notifications that never show what was written.
+- **Chat**: one chat for everyone plus a thread per project. Replies, unread dots, photos, documents, voice notes recorded in the app, a shared sticker tray, and notifications that never show what was written.
 - **Team**: invite and remove people, owners and members, connector keys for Claude and Lovable, notifications, lock and sign out.
 
 Your eight projects come preloaded: Yavo, Longday, the trading bot, Million Kwacha, Health navigator, the visa and scholarship agent, Exam Twin and the AI phone receptionist.
 
 ## How it stays private
 
-- Everything you write (ideas, notes, progress, photos, messages) is encrypted on the phone with AES 256 before it is saved. The key comes from the vault passphrase, which never leaves your phones.
+- Everything you write or send (ideas, notes, progress, photos, files, voice notes, stickers, messages) is encrypted on the phone with AES 256 before it is saved. The key comes from the vault passphrase, which never leaves your phones.
 - The database only stores scrambled text. Row level security means only people on the member list can even fetch it, and only owners can invite or remove people.
 - Everyone signs in with a username and password. No email addresses are collected, stored or shown. Accounts can only be made with the one-time setup code (the owner) or a one-time invite code from an owner. Codes are stored only as hashes and invite codes expire after 14 days.
 - A project you switch to **Claude can read** is stored readable so your connectors can use it. Chat and photos are always encrypted, whatever that switch says.
@@ -58,8 +58,10 @@ What the connector can do: list shared projects, read one with its progress log,
 
 ## Good to know
 
-- Removing someone takes them out immediately: the database refuses them, their connector keys stop working and their notifications stop. They still know the passphrase, so if that matters, start a new vault. Changing the passphrase in place is not built yet.
+- Removing someone takes them out immediately: the database refuses them, their connector keys stop working and their notifications stop. They still know the passphrase, so if that matters, start a new vault.
 - Notifications on iPhone need iOS 16.4 or later and only work from the Home Screen app.
+- Files in chat can be up to 25 MB each, voice notes up to 10 minutes, stickers up to 3 MB. The free Supabase plan holds 1 GB of files in total.
+- Starter stickers are Fluent Emoji by Microsoft, MIT licence (public/stickers/LICENSE.txt).
 - Each phone can stay unlocked (the key is kept on the device in a form it cannot export) or ask for the passphrase every time. Use **Lock now** under Team when you hand your phone to someone.
 
 ## For developers

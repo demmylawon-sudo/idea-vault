@@ -53,8 +53,15 @@ export type Message = {
   sender: string;
   createdAt: string;
   replyTo?: string;
+  files?: Attachment[];
+  sticker?: StickerRef;
   broken?: boolean;
 };
+
+export type StickerRef = { builtin?: string; path?: string; iv?: string; type?: string };
+export type Sticker = { id: string; path: string; iv: string; type: string; createdBy: string; createdAt: string };
+
+export type Attachment = { path: string; iv: string; name: string; type: string; size: number; kind: 'image' | 'audio' | 'file'; w?: number; h?: number; secs?: number };
 
 export type Member = {
   userId: string;

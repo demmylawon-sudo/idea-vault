@@ -3,8 +3,9 @@ import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase, configured } from './supabase';
 import { b64, checkVerifier, deriveKey, makeVerifier, newKdf, open, openBytes, passphraseBits, passphraseVariants, seal, sealBytes, newConnectorKey, sha256Hex, tidyPassphrase, unb64, type Kdf, type Sealed } from './crypto';
 import { BUCKET } from './images';
+import { moveSealed, removeFiles, uploadDraft, type Draft } from './files';
 import { forgetKeys, loadKey, saveKey } from './keystore';
-import { blankEntry, type Entry, type ImageRef, type EntryData, type Invite, type Kind, type Member, type Message, type Role, type UpdateNote, type Vault } from './types';
+import { blankEntry, type Attachment, type Entry, type Sticker, type StickerRef, type ImageRef, type EntryData, type Invite, type Kind, type Member, type Message, type Role, type UpdateNote, type Vault } from './types';
 
 export type Phase = 'boot' | 'unconfigured' | 'signedOut' | 'setup' | 'notInvited' | 'locked' | 'loading' | 'ready';
 
@@ -27,6 +28,7 @@ type State = {
   entries: Record<string, Entry>;
   updates: Record<string, UpdateNote>;
   messages: Record<string, Message>;
+  stickers: Record<string, Sticker>;
   tokens: ConnectorToken[];
   online: boolean;
   error: string | null;
@@ -45,6 +47,7 @@ let state: State = {
   entries: {},
   updates: {},
   messages: {},
+  stickers: {},
   tokens: [],
   online: true,
   error: null,
@@ -89,7 +92,7 @@ async function relock(v?: { kdf: Kdf; verifier: Sealed }) {
   key = null;
   await forgetKeys();
   teardown();
-  set({ phase: 'locked', vault: { ...cur, kdf: next.kdf, verifier: next.verifier }, entries: {}, updates: {}, messages: {}, notice: 'The vault passphrase was changed. Enter the new one to unlock.' });
+  set({ phase: 'locked', vault: { ...cur, kdf: next.kdf, verifier: next.verifier }, entries: {}, updates: {}, messages: {}, stickers: {}, notice: 'The vault passphrase was changed. Enter the new one to unlock.' });
 }
 
 async function guard<T extends { error: { message: string } | null }>(res: T): Promise<T> {
@@ -142,10 +145,31 @@ async function updateFromRow(r: UpdateRow): Promise<UpdateNote | null> {
   }
 }
 
+function cleanSticker(x: StickerRef | undefined, vaultId: string): StickerRef | null {
+  if (!x || typeof x !== 'object') return null;
+  if (typeof x.builtin === 'string' && /^[a-z0-9-]{1,40}$/.test(x.builtin)) return { builtin: x.builtin };
+  if (typeof x.path === 'string' && x.path.startsWith(`${vaultId}/`) && typeof x.iv === 'string') return { path: x.path, iv: x.iv, type: typeof x.type === 'string' ? x.type : 'image/png' };
+  return null;
+}
+
+type StickerRow = { id: string; vault_id: string; iv: string; ct: string; created_by: string; created_at: string };
+
+async function stickerFromRow(r: StickerRow): Promise<Sticker | null> {
+  try {
+    const body = await open<{ path: string; iv: string; type: string }>(key!, { iv: r.iv, ct: r.ct }, `stickers:${r.id}`);
+    if (typeof body.path !== 'string' || !body.path.startsWith(`${r.vault_id}/`)) return null;
+    return { id: r.id, path: body.path, iv: body.iv, type: body.type || 'image/png', createdBy: r.created_by, createdAt: r.created_at };
+  } catch {
+    return null;
+  }
+}
+
 async function messageFromRow(r: MessageRow): Promise<Message> {
   try {
-    const body = await open<{ text: string; replyTo?: string }>(key!, { iv: r.iv, ct: r.ct }, `messages:${r.id}`);
-    return { id: r.id, channel: r.channel, text: String(body.text || ''), replyTo: body.replyTo, sender: r.sender, createdAt: r.created_at };
+    const body = await open<{ text: string; replyTo?: string; files?: Attachment[]; sticker?: StickerRef }>(key!, { iv: r.iv, ct: r.ct }, `messages:${r.id}`);
+    const files = Array.isArray(body.files) ? body.files.filter((f) => f && typeof f.path === 'string' && f.path.startsWith(`${r.vault_id}/`)) : [];
+    const sticker = cleanSticker(body.sticker, r.vault_id);
+    return { id: r.id, channel: r.channel, text: String(body.text || ''), replyTo: body.replyTo, ...(files.length ? { files } : {}), ...(sticker ? { sticker } : {}), sender: r.sender, createdAt: r.created_at };
   } catch {
     return { id: r.id, channel: r.channel, text: 'This message could not be unlocked.', sender: r.sender, createdAt: r.created_at, broken: true };
   }
@@ -179,7 +203,7 @@ async function onSession(session: Session | null) {
   if (!session) {
     teardown();
     key = null;
-    return set({ phase: 'signedOut', session: null, userId: null, username: null, vault: null, me: null, entries: {}, updates: {}, messages: {}, members: [] });
+    return set({ phase: 'signedOut', session: null, userId: null, username: null, vault: null, me: null, entries: {}, updates: {}, messages: {}, stickers: {}, members: [] });
   }
   set({ session, userId: session.user.id, username: String(session.user.user_metadata?.username || session.user.email?.split('@')[0] || '') || null });
   await findVault();
@@ -283,7 +307,7 @@ export async function lock() {
   key = null;
   await forgetKeys();
   teardown();
-  set({ phase: 'locked', entries: {}, updates: {}, messages: {} });
+  set({ phase: 'locked', entries: {}, updates: {}, messages: {}, stickers: {} });
 }
 
 async function loadAll() {
@@ -295,13 +319,14 @@ async function loadAll() {
 
 async function refreshAll() {
   const vid = state.vault!.id;
-  const [e, u, m, mem, inv, tok] = await Promise.all([
+  const [e, u, m, mem, inv, tok, st] = await Promise.all([
     supabase.from('entries').select('*').eq('vault_id', vid),
     supabase.from('updates').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(2000),
     supabase.from('messages').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(1500),
     supabase.from('members').select('user_id, username, display_name, role, created_at').eq('vault_id', vid),
     supabase.from('invites').select('id, label, role, created_at, expires_at').eq('vault_id', vid).gt('expires_at', new Date().toISOString()),
     supabase.from('connector_tokens').select('id, label, created_at, last_used_at').eq('vault_id', vid),
+    supabase.from('stickers').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(500),
   ]);
   const err = e.error || u.error || m.error || mem.error;
   if (err) {
@@ -314,6 +339,8 @@ async function refreshAll() {
   for (const x of await Promise.all((u.data as UpdateRow[]).map(updateFromRow))) if (x) updates[x.id] = x;
   const messages: Record<string, Message> = {};
   for (const x of await Promise.all((m.data as MessageRow[]).map(messageFromRow))) messages[x.id] = x;
+  const stickers: Record<string, Sticker> = {};
+  for (const x of await Promise.all(((st.data || []) as StickerRow[]).map(stickerFromRow))) if (x) stickers[x.id] = x;
   const members = (mem.data || []).map(memberFromRow);
   const me = members.find((x) => x.userId === state.userId) || state.me;
   if (!me) {
@@ -324,6 +351,7 @@ async function refreshAll() {
     entries,
     updates,
     messages,
+    stickers,
     members,
     me,
     invites: (inv.data || []).map((r) => ({ id: r.id, label: r.label, role: r.role as Role, createdAt: r.created_at, expiresAt: r.expires_at })),
@@ -368,6 +396,18 @@ function subscribe() {
         const messages = { ...s.messages };
         delete messages[id];
         return { messages };
+      });
+    })
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'stickers', filter: `vault_id=eq.${vid}` }, async (p) => {
+      const x = await stickerFromRow(p.new as StickerRow);
+      if (x) set((s) => ({ stickers: { ...s.stickers, [x.id]: x } }));
+    })
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'stickers' }, (p) => {
+      const id = (p.old as { id: string }).id;
+      set((s) => {
+        const stickers = { ...s.stickers };
+        delete stickers[id];
+        return { stickers };
       });
     })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'members', filter: `vault_id=eq.${vid}` }, () => refreshAll().catch(() => {}))
@@ -470,10 +510,52 @@ export async function deleteUpdate(id: string) {
   await supabase.from('updates').delete().eq('id', id);
 }
 
-export async function sendMessage(channelId: string, text: string, replyTo?: string) {
+export async function sendMessage(channelId: string, text: string, replyTo?: string, drafts: Draft[] = [], progress: (done: number, total: number) => void = () => {}) {
   const id = crypto.randomUUID();
-  const sealed = await seal(key!, { text, ...(replyTo ? { replyTo } : {}) }, `messages:${id}`);
-  const msg: Message = { id, channel: channelId, text, replyTo, sender: state.userId!, createdAt: new Date().toISOString() };
+  const vaultId = state.vault!.id;
+  const sealKey = key!;
+  const files: Attachment[] = [];
+  try {
+    for (const d of drafts) {
+      progress(files.length, drafts.length);
+      files.push(await uploadDraft(sealKey, vaultId, d));
+    }
+    progress(files.length, drafts.length);
+  } catch (x) {
+    await removeFiles(files.map((f) => f.path)).catch(() => {});
+    throw x;
+  }
+  if (sealKey !== key) {
+    await removeFiles(files.map((f) => f.path)).catch(() => {});
+    throw new Error('The vault passphrase was changed. Unlock again and resend.');
+  }
+  const sealed = await seal(sealKey, { text, ...(replyTo ? { replyTo } : {}), ...(files.length ? { files } : {}) }, `messages:${id}`);
+  const msg: Message = { id, channel: channelId, text, replyTo, ...(files.length ? { files } : {}), sender: state.userId!, createdAt: new Date().toISOString() };
+  set((s) => ({ messages: { ...s.messages, [id]: msg } }));
+  let failed: unknown = null;
+  try {
+    const { error } = await guard(await supabase.from('messages').insert({ id, vault_id: vaultId, channel: channelId, kid: kid(), ...sealed }));
+    failed = error;
+  } catch (x) {
+    failed = x;
+  }
+  if (failed) {
+    set((s) => {
+      const messages = { ...s.messages };
+      delete messages[id];
+      return { messages };
+    });
+    await removeFiles(files.map((f) => f.path)).catch(() => {});
+    throw failed;
+  }
+  notify('message', id);
+}
+
+export async function sendSticker(channelId: string, sticker: StickerRef) {
+  const id = crypto.randomUUID();
+  const ref: StickerRef = sticker.builtin ? { builtin: sticker.builtin } : { path: sticker.path, iv: sticker.iv, type: sticker.type };
+  const sealed = await seal(key!, { text: '', sticker: ref }, `messages:${id}`);
+  const msg: Message = { id, channel: channelId, text: '', sticker: ref, sender: state.userId!, createdAt: new Date().toISOString() };
   set((s) => ({ messages: { ...s.messages, [id]: msg } }));
   const { error } = await guard(await supabase.from('messages').insert({ id, vault_id: state.vault!.id, channel: channelId, kid: kid(), ...sealed }));
   if (error) {
@@ -487,13 +569,51 @@ export async function sendMessage(channelId: string, text: string, replyTo?: str
   notify('message', id);
 }
 
+export async function addSticker(d: Draft): Promise<Sticker> {
+  const vaultId = state.vault!.id;
+  const sealKey = key!;
+  const file = await uploadDraft(sealKey, vaultId, d);
+  const id = crypto.randomUUID();
+  const sealed = await seal(sealKey, { path: file.path, iv: file.iv, type: file.type }, `stickers:${id}`);
+  const st: Sticker = { id, path: file.path, iv: file.iv, type: file.type, createdBy: state.userId!, createdAt: new Date().toISOString() };
+  let failed: unknown = null;
+  try {
+    const { error } = await guard(await supabase.from('stickers').insert({ id, vault_id: vaultId, kid: kid(), ...sealed }));
+    failed = error;
+  } catch (x) {
+    failed = x;
+  }
+  if (failed) {
+    await removeFiles([file.path]).catch(() => {});
+    throw failed;
+  }
+  set((s) => ({ stickers: { ...s.stickers, [id]: st } }));
+  return st;
+}
+
+export async function removeSticker(id: string) {
+  const cur = state.stickers[id];
+  set((s) => {
+    const stickers = { ...s.stickers };
+    delete stickers[id];
+    return { stickers };
+  });
+  const { error } = await supabase.from('stickers').delete().eq('id', id);
+  if (error) {
+    if (cur) set((s) => ({ stickers: { ...s.stickers, [id]: cur } }));
+    throw error;
+  }
+}
+
 export async function deleteMessage(id: string) {
+  const paths = (state.messages[id]?.files || []).map((f) => f.path);
   set((s) => {
     const messages = { ...s.messages };
     delete messages[id];
     return { messages };
   });
   await supabase.from('messages').delete().eq('id', id);
+  await removeFiles(paths).catch(() => {});
 }
 
 export async function invite(label: string, role: Role = 'member'): Promise<string> {
@@ -621,21 +741,36 @@ export async function changePassphrase(current: string, next: string, remember: 
 
 async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey: CryptoKey, verifier: Sealed, remember: boolean, progress: (label: string) => void) {
   progress('Reading everything in the vault');
-  const [e, u, m] = await Promise.all([
+  const [e, u, m, st] = await Promise.all([
     supabase.from('entries').select('id, open, plain, iv, ct').eq('vault_id', v.id),
     supabase.from('updates').select('id, iv, ct').eq('vault_id', v.id).is('plain', null),
     supabase.from('messages').select('id, iv, ct').eq('vault_id', v.id),
+    supabase.from('stickers').select('id, iv, ct').eq('vault_id', v.id),
   ]);
-  const readErr = e.error || u.error || m.error;
+  const readErr = e.error || u.error || m.error || st.error;
   if (readErr) throw readErr;
   const entryRows = (e.data || []) as { id: string; open: boolean; plain: Partial<EntryData> | null; iv: string | null; ct: string | null }[];
   const updateRows = (u.data || []) as { id: string; iv: string; ct: string }[];
   const messageRows = (m.data || []) as { id: string; iv: string; ct: string }[];
+  const stickerRows = (st.data || []) as { id: string; iv: string; ct: string }[];
 
   progress('Locking it all with the new passphrase');
   const fail = (what: string) => new Error(`${what} could not be unlocked with the current passphrase, so nothing was changed.`);
   const uploaded: string[] = [];
   const replaced: string[] = [];
+  const moves = new Map<string, Promise<{ path: string; iv: string }>>();
+  const move = (path: string, iv: string, what: string) => {
+    let p = moves.get(path);
+    if (!p) {
+      p = moveSealed(oldKey, newKey, v.id, path, iv, what).then((r) => {
+        uploaded.push(r.path);
+        replaced.push(path);
+        return r;
+      });
+      moves.set(path, p);
+    }
+    return p;
+  };
   try {
     const entries: Record<string, unknown>[] = [];
     for (const r of entryRows) {
@@ -690,13 +825,40 @@ async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey:
     }
     const messages: Record<string, unknown>[] = [];
     for (const r of messageRows) {
-      let body: unknown;
+      let body: { files?: Attachment[]; sticker?: StickerRef } & Record<string, unknown>;
       try {
         body = await open(oldKey, r, `messages:${r.id}`);
       } catch {
         throw fail('A message');
       }
+      if (Array.isArray(body.files) && body.files.length) {
+        const files: Attachment[] = [];
+        for (const f of body.files) {
+          if (!f?.iv || typeof f.path !== 'string' || !f.path.startsWith(`${v.id}/`)) {
+            files.push(f);
+            continue;
+          }
+          files.push({ ...f, ...(await move(f.path, f.iv, 'A file in chat')) });
+        }
+        body = { ...body, files };
+      }
+      const sref = body.sticker;
+      if (sref && typeof sref.path === 'string' && typeof sref.iv === 'string' && sref.path.startsWith(`${v.id}/`)) {
+        body = { ...body, sticker: { ...sref, ...(await move(sref.path, sref.iv, 'A sticker')) } };
+      }
       messages.push({ id: r.id, prev: r.ct, ...(await seal(newKey, body, `messages:${r.id}`)) });
+    }
+
+    const stickers: Record<string, unknown>[] = [];
+    for (const r of stickerRows) {
+      let body: { path: string; iv: string; type: string };
+      try {
+        body = await open(oldKey, r, `stickers:${r.id}`);
+      } catch {
+        throw fail('A sticker');
+      }
+      const next = typeof body.path === 'string' && body.path.startsWith(`${v.id}/`) ? { ...body, ...(await move(body.path, body.iv, 'A sticker')) } : body;
+      stickers.push({ id: r.id, prev: r.ct, ...(await seal(newKey, next, `stickers:${r.id}`)) });
     }
 
     progress('Saving');
@@ -708,6 +870,7 @@ async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey:
       p_entries: entries,
       p_updates: updates,
       p_messages: messages,
+      p_stickers: stickers,
     });
     if (error) throw new Error(/changed_elsewhere/.test(error.message) ? 'Something was added or changed while this ran. Nothing was changed, so try again.' : error.message);
   } catch (x) {

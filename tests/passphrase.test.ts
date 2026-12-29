@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 type Row = Record<string, unknown>;
-const db: Record<string, Row[]> = { vaults: [], members: [], entries: [], updates: [], messages: [], invites: [], connector_tokens: [] };
+const db: Record<string, Row[]> = { vaults: [], members: [], entries: [], updates: [], messages: [], stickers: [], invites: [], connector_tokens: [] };
 const files = new Map<string, Uint8Array>();
 const hooks: { beforeRpc?: () => void } = {};
 const USER = '00000000-0000-4000-8000-000000000001';
@@ -12,6 +12,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string } |
   private one = false;
   private patch: Row | null = null;
   private insertRows: Row[] | null = null;
+  private del = false;
   constructor(private table: string) {}
   select() { return this; }
   order() { return this; }
@@ -22,7 +23,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string } |
   single() { this.one = true; return this; }
   update(p: Row) { this.patch = p; return this; }
   insert(r: Row | Row[]) { this.insertRows = Array.isArray(r) ? r : [r]; return this; }
-  delete() { this.patch = {}; return this; }
+  delete() { this.del = true; return this; }
   then<A, B>(ok?: ((v: { data: unknown; error: { message: string } | null }) => A | PromiseLike<A>) | null, bad?: ((e: unknown) => B | PromiseLike<B>) | null) {
     return Promise.resolve(this.run()).then(ok, bad);
   }
@@ -37,6 +38,10 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string } |
       return { data: null, error: null };
     }
     const hit = rows.filter((r) => this.filters.every((f) => f(r)));
+    if (this.del) {
+      db[this.table] = rows.filter((r) => !hit.includes(r));
+      return { data: null, error: null };
+    }
     if (this.patch) {
       for (const r of hit) {
         const err = kidError(this.table, { ...r, ...this.patch });
@@ -51,7 +56,7 @@ class Query implements PromiseLike<{ data: unknown; error: { message: string } |
 }
 
 function kidError(table: string, r: Row) {
-  if (!['entries', 'updates', 'messages'].includes(table) || !r.ct) return null;
+  if (!['entries', 'updates', 'messages', 'stickers'].includes(table) || !r.ct) return null;
   const salt = (db.vaults[0].kdf as { salt: string }).salt;
   return r.kid === salt ? null : 'passphrase_changed: The vault passphrase was changed.';
 }
@@ -63,10 +68,12 @@ function rekey(a: Row) {
   const pe = a.p_entries as Row[];
   const pu = a.p_updates as Row[];
   const pm = a.p_messages as Row[];
+  const ps = (a.p_stickers || []) as Row[];
   const covered = (rows: Row[], list: Row[]) => rows.every((r) => list.some((x) => x.id === r.id && x.prev === r.ct));
   if (!covered(db.entries.filter((r) => !r.open), pe.filter((x) => !x.open))) return { message: 'changed_elsewhere' };
   if (!covered(db.updates.filter((r) => r.plain == null), pu)) return { message: 'changed_elsewhere' };
   if (!covered(db.messages, pm)) return { message: 'changed_elsewhere' };
+  if (!covered(db.stickers, ps)) return { message: 'changed_elsewhere' };
   const salt = (a.p_kdf as { salt: string }).salt;
   for (const x of pe) {
     const r = db.entries.find((e) => e.id === x.id)!;
@@ -75,6 +82,7 @@ function rekey(a: Row) {
   }
   for (const x of pu) Object.assign(db.updates.find((e) => e.id === x.id)!, { iv: x.iv, ct: x.ct, kid: salt });
   for (const x of pm) Object.assign(db.messages.find((e) => e.id === x.id)!, { iv: x.iv, ct: x.ct, kid: salt });
+  for (const x of ps) Object.assign(db.stickers.find((e) => e.id === x.id)!, { iv: x.iv, ct: x.ct, kid: salt });
   Object.assign(v, { kdf: a.p_kdf, verifier: a.p_verifier });
   return null;
 }
@@ -169,6 +177,49 @@ describe('vault passphrase', () => {
     expect(Object.values(store.getState().entries).map((e) => e.data.title).sort()).toEqual(['Exam Twin', 'Longday', 'Yavo']);
   }, 60000);
 
+  it('sends photos, documents, voice notes and stickers encrypted, and deleting a message removes its files', async () => {
+    const k = store.getKey()!;
+    const doc = new Uint8Array([9, 8, 7, 6, 5]);
+    const voice = new Uint8Array([4, 4, 4, 4]);
+    const before = files.size;
+    await store.sendMessage('general', 'look', undefined, [
+      { blob: new Blob([doc], { type: 'application/pdf' }), name: 'plan.pdf', type: 'application/pdf', kind: 'file' },
+      { blob: new Blob([voice], { type: 'audio/mp4' }), name: 'Voice note.m4a', type: 'audio/mp4', kind: 'audio', secs: 3 },
+    ]);
+    const row = db.messages[db.messages.length - 1];
+    const body = await crypto.open<{ text: string; files: { path: string; iv: string; name: string; kind: string; size: number }[] }>(k, row as Sealed, `messages:${row.id}`);
+    expect(body.text).toBe('look');
+    expect(body.files.map((f) => [f.name, f.kind, f.size])).toEqual([['plan.pdf', 'file', 5], ['Voice note.m4a', 'audio', 4]]);
+    for (const f of body.files) {
+      expect(f.path.startsWith(`${VAULT}/`)).toBe(true);
+      const stored = files.get(f.path)!;
+      expect(stored.length).toBeGreaterThan(16);
+      expect(Buffer.from(stored).includes(Buffer.from(doc))).toBe(false);
+    }
+    const pdf = await crypto.openBytes(k, crypto.unb64(body.files[0].iv), files.get(body.files[0].path)!.slice().buffer, `files:${body.files[0].path}`);
+    expect(new Uint8Array(pdf)).toEqual(doc);
+    expect(files.size).toBe(before + 2);
+    await store.deleteMessage(row.id as string);
+    expect(files.size).toBe(before);
+
+    await expect(store.sendMessage('general', '', undefined, [{ blob: new Blob([new Uint8Array(26 * 1024 * 1024)]), name: 'big.mov', type: 'video/quicktime', kind: 'file' }])).rejects.toThrow(/25 MB/);
+    expect(files.size).toBe(before);
+
+    await store.sendMessage('general', 'keep', undefined, [{ blob: new Blob([doc], { type: 'application/pdf' }), name: 'keep.pdf', type: 'application/pdf', kind: 'file' }]);
+    const gif = new Uint8Array([71, 73, 70, 56, 57, 97, 1, 2, 3]);
+    const st = await store.addSticker({ blob: new Blob([gif], { type: 'image/gif' }), name: 'sticker', type: 'image/gif', kind: 'image' });
+    expect(db.stickers.length).toBe(1);
+    expect(await crypto.open(k, db.stickers[0] as Sealed, `stickers:${st.id}`)).toEqual({ path: st.path, iv: st.iv, type: 'image/gif' });
+    await store.sendSticker('general', { path: st.path, iv: st.iv, type: st.type });
+    await store.sendSticker('general', { builtin: 'thumbs-up' });
+    const sm = db.messages.slice(-2);
+    expect(await crypto.open(k, sm[0] as Sealed, `messages:${sm[0].id}`)).toEqual({ text: '', sticker: { path: st.path, iv: st.iv, type: 'image/gif' } });
+    expect(await crypto.open(k, sm[1] as Sealed, `messages:${sm[1].id}`)).toEqual({ text: '', sticker: { builtin: 'thumbs-up' } });
+    await store.deleteMessage(sm[0].id as string);
+    expect(files.has(st.path)).toBe(true);
+    await store.sendSticker('general', { path: st.path, iv: st.iv, type: st.type });
+  }, 60000);
+
   it('changes nothing when the current passphrase is wrong', async () => {
     const before = JSON.stringify(db);
     await expect(store.changePassphrase('wrong words here', NEW, false)).rejects.toThrow(/current passphrase/);
@@ -208,6 +259,20 @@ describe('vault passphrase', () => {
     expect([...db.entries.slice(0, 2), ...db.updates, ...db.messages].every((r) => r.kid === v.kdf.salt)).toBe(true);
     expect(store.getState().phase).toBe('ready');
     expect(Object.values(store.getState().entries).every((e) => !e.broken)).toBe(true);
+    const bodies = await Promise.all(db.messages.map((m) => crypto.open<{ text: string; files?: { path: string; iv: string }[]; sticker?: { path?: string; iv?: string; builtin?: string } }>(nk, m as Sealed, `messages:${m.id}`)));
+    const keep = bodies.find((b) => b.text === 'keep')!;
+    const kf = keep.files![0];
+    expect(new Uint8Array(await crypto.openBytes(nk, crypto.unb64(kf.iv), files.get(kf.path)!.slice().buffer, `files:${kf.path}`))).toEqual(new Uint8Array([9, 8, 7, 6, 5]));
+    const sticker = await crypto.open<{ path: string; iv: string }>(nk, db.stickers[0] as Sealed, `stickers:${db.stickers[0].id}`);
+    const sent = bodies.filter((b) => b.sticker?.path);
+    expect(sent.length).toBe(1);
+    expect(sent[0].sticker!.path).toBe(sticker.path);
+    expect(sent[0].sticker!.iv).toBe(sticker.iv);
+    expect(new Uint8Array(await crypto.openBytes(nk, crypto.unb64(sticker.iv), files.get(sticker.path)!.slice().buffer, `files:${sticker.path}`))[0]).toBe(71);
+    expect(bodies.some((b) => b.sticker?.builtin === 'thumbs-up')).toBe(true);
+    expect([...files.keys()].filter((p) => p.startsWith(`${VAULT}/`)).length).toBe(4);
+    expect(db.stickers.every((r) => r.kid === v.kdf.salt)).toBe(true);
+    expect(Object.values(store.getState().stickers).length).toBe(1);
     await store.sendMessage('general', 'after the change');
     const last = db.messages[db.messages.length - 1];
     expect(await crypto.open(nk, last as Sealed, `messages:${last.id}`)).toEqual({ text: 'after the change' });

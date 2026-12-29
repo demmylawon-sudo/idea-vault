@@ -226,9 +226,9 @@ grant update (display_name) on public.members to authenticated;
 revoke update on public.vaults from authenticated, anon;
 grant update (name) on public.vaults to authenticated;
 revoke update on public.entries from authenticated, anon;
-grant update (kind, open, plain, iv, ct) on public.entries to authenticated;
+grant update (kind, open, plain, iv, ct, kid) on public.entries to authenticated;
 revoke update on public.updates from authenticated, anon;
-grant update (plain, iv, ct) on public.updates to authenticated;
+grant update (plain, iv, ct, kid) on public.updates to authenticated;
 revoke update on public.connector_tokens from authenticated, anon;
 revoke all on public.app_secrets from authenticated, anon;
 revoke all on public.vaults, public.members, public.invites, public.entries, public.updates, public.messages, public.push_subscriptions, public.connector_tokens from anon;
@@ -505,7 +505,54 @@ grant execute on function public.vault_exists(), public.register_owner(text, tex
 grant execute on function public.create_vault(text, jsonb, jsonb, text), public.create_invite(uuid, text, text), public.reset_member_password(uuid, uuid, text)
   to authenticated;
 
-create or replace function public.rekey_vault(p_vault uuid, p_old_salt text, p_kdf jsonb, p_verifier jsonb, p_entries jsonb, p_updates jsonb, p_messages jsonb)
+create or replace function private.check_kid()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.ct is null or current_setting('vault.rekey', true) = '1' then return new; end if;
+  if new.kid is distinct from (select kdf->>'salt' from public.vaults where id = new.vault_id) then
+    raise exception 'passphrase_changed: The vault passphrase was changed. Reopen the app and enter the new one.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists entries_kid on public.entries;
+create trigger entries_kid before insert or update on public.entries for each row execute function private.check_kid();
+drop trigger if exists updates_kid on public.updates;
+create trigger updates_kid before insert or update on public.updates for each row execute function private.check_kid();
+drop trigger if exists messages_kid on public.messages;
+create trigger messages_kid before insert or update on public.messages for each row execute function private.check_kid();
+
+revoke all on function private.check_kid() from public, anon, authenticated;
+
+create table if not exists public.stickers (
+  id uuid primary key,
+  vault_id uuid not null references public.vaults(id) on delete cascade,
+  iv text not null,
+  ct text not null,
+  kid text,
+  created_by uuid not null default auth.uid() references auth.users(id),
+  created_at timestamptz not null default now()
+);
+create index if not exists stickers_vault_idx on public.stickers(vault_id, created_at desc);
+create index if not exists stickers_creator_idx on public.stickers(created_by);
+alter table public.stickers enable row level security;
+revoke all on public.stickers from anon;
+drop policy if exists stickers_read on public.stickers;
+create policy stickers_read on public.stickers for select to authenticated using (private.is_member(vault_id));
+drop policy if exists stickers_insert on public.stickers;
+create policy stickers_insert on public.stickers for insert to authenticated with check (private.is_member(vault_id) and created_by = (select auth.uid()));
+drop policy if exists stickers_delete on public.stickers;
+create policy stickers_delete on public.stickers for delete to authenticated using (private.is_member(vault_id));
+drop trigger if exists stickers_kid on public.stickers;
+create trigger stickers_kid before insert or update on public.stickers for each row execute function private.check_kid();
+do $$ begin
+  begin alter publication supabase_realtime add table public.stickers; exception when others then null; end;
+end $$;
+alter table public.stickers replica identity full;
+
+update storage.buckets set file_size_limit = 27262976 where id = 'vault-files';
+
+drop function if exists public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb);
+create or replace function public.rekey_vault(p_vault uuid, p_old_salt text, p_kdf jsonb, p_verifier jsonb, p_entries jsonb, p_updates jsonb, p_messages jsonb, p_stickers jsonb default '[]'::jsonb)
 returns void language plpgsql security definer set search_path = public as $$
 declare v_salt text; v_new text := p_kdf->>'salt'; n int; want int;
 begin
@@ -514,7 +561,7 @@ begin
     raise exception 'Bad key settings';
   end if;
   if jsonb_typeof(p_verifier->'iv') is distinct from 'string' or jsonb_typeof(p_verifier->'ct') is distinct from 'string' then raise exception 'Bad verifier'; end if;
-  if jsonb_typeof(p_entries) <> 'array' or jsonb_typeof(p_updates) <> 'array' or jsonb_typeof(p_messages) <> 'array' then raise exception 'Bad payload'; end if;
+  if jsonb_typeof(p_entries) <> 'array' or jsonb_typeof(p_updates) <> 'array' or jsonb_typeof(p_messages) <> 'array' or jsonb_typeof(p_stickers) <> 'array' then raise exception 'Bad payload'; end if;
 
   select kdf->>'salt' into v_salt from public.vaults where id = p_vault for update;
   if v_salt is null or v_salt is distinct from p_old_salt then raise exception 'changed_elsewhere'; end if;
@@ -527,6 +574,9 @@ begin
   if n > 0 then raise exception 'changed_elsewhere'; end if;
   select count(*) into n from public.messages m where m.vault_id = p_vault
     and not exists (select 1 from jsonb_array_elements(p_messages) x where (x->>'id')::uuid = m.id and x->>'prev' = m.ct);
+  if n > 0 then raise exception 'changed_elsewhere'; end if;
+  select count(*) into n from public.stickers s where s.vault_id = p_vault
+    and not exists (select 1 from jsonb_array_elements(p_stickers) x where (x->>'id')::uuid = s.id and x->>'prev' = s.ct);
   if n > 0 then raise exception 'changed_elsewhere'; end if;
 
   perform set_config('vault.rekey', '1', true);
@@ -557,27 +607,15 @@ begin
   get diagnostics n = row_count;
   if n <> jsonb_array_length(p_messages) then raise exception 'changed_elsewhere'; end if;
 
+  update public.stickers s set iv = x->>'iv', ct = x->>'ct', kid = v_new
+    from jsonb_array_elements(p_stickers) x
+    where s.id = (x->>'id')::uuid and s.vault_id = p_vault and s.ct = x->>'prev';
+  get diagnostics n = row_count;
+  if n <> jsonb_array_length(p_stickers) then raise exception 'changed_elsewhere'; end if;
+
   update public.vaults set kdf = p_kdf, verifier = p_verifier where id = p_vault;
   perform set_config('vault.rekey', '', true);
 end $$;
 
-revoke execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb) from public, anon, authenticated;
-grant execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb) to authenticated;
-
-create or replace function private.check_kid()
-returns trigger language plpgsql security definer set search_path = public as $$
-begin
-  if new.ct is null or current_setting('vault.rekey', true) = '1' then return new; end if;
-  if new.kid is distinct from (select kdf->>'salt' from public.vaults where id = new.vault_id) then
-    raise exception 'passphrase_changed: The vault passphrase was changed. Reopen the app and enter the new one.';
-  end if;
-  return new;
-end $$;
-drop trigger if exists entries_kid on public.entries;
-create trigger entries_kid before insert or update on public.entries for each row execute function private.check_kid();
-drop trigger if exists updates_kid on public.updates;
-create trigger updates_kid before insert or update on public.updates for each row execute function private.check_kid();
-drop trigger if exists messages_kid on public.messages;
-create trigger messages_kid before insert or update on public.messages for each row execute function private.check_kid();
-
-revoke all on function private.check_kid() from public, anon, authenticated;
+revoke execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb) from public, anon, authenticated;
+grant execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb) to authenticated;
