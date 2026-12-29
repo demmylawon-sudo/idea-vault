@@ -317,7 +317,7 @@ drop trigger if exists idea_vault_signup_gate on auth.users;
 create trigger idea_vault_signup_gate before insert on auth.users for each row execute function private.signup_gate();
 
 create or replace function private.server_ok(p_key text) returns boolean language sql stable security definer set search_path = public, extensions as $$
-  select exists (select 1 from public.app_secrets where key = 'server_key_sha256' and value = encode(extensions.digest(coalesce(p_key, ''), 'sha256'), 'hex'));
+  select exists (select 1 from public.app_secrets where key in ('server_key_sha256', 'server_key_cf_sha256') and value = encode(extensions.digest(coalesce(p_key, ''), 'sha256'), 'hex'));
 $$;
 
 revoke all on function private.norm_code(text), private.login_email(text), private.make_login(text, text), private.signup_gate(), private.server_ok(text) from public, anon, authenticated;

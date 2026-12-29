@@ -1,0 +1,16 @@
+{
+  "name": "ourideavault",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    "SUPABASE_URL": "https://klkurwqxsnyxfqethvtj.supabase.co",
+    "SUPABASE_ANON_KEY": "sb_publishable_ri_cSYGjAVcyk8wFaYBt7w_myBlVoN5"
+  },
+  "observability": { "enabled": true }
+}

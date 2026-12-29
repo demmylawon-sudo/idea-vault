@@ -25,11 +25,11 @@ There is no way to recover a forgotten passphrase. Write it down somewhere safe.
 
 ## Setup
 
-The database (Supabase project `idea-vault`) and hosting (Vercel project `idea-vault`, at https://ourideavault.vercel.app) are set up, including the access rules, photo storage, sign-up lock and a one-time setup code. Nothing is left to do in either dashboard.
+The database (Supabase project `idea-vault`) and hosting (Cloudflare Worker `ourideavault`, at https://ourideavault.demmylawon.workers.dev) are set up, including the access rules, photo storage, sign-up lock and a one-time setup code. Nothing is left to do in either dashboard.
 
 ### 1. Your iPhone
 
-1. Open https://ourideavault.vercel.app in **Safari**.
+1. Open https://ourideavault.demmylawon.workers.dev in **Safari**.
 2. Tap **Share**, then **Add to Home Screen**, then **Add**.
 3. Open **Vault** from the Home Screen. On a fresh vault it opens on **Set up the vault**: enter the setup code, pick a username and a password.
 4. Enter your name and the vault name, choose a passphrase (or tap **Suggest one**), and keep the projects you want. The setup code works once.
@@ -45,7 +45,7 @@ If someone forgets their password, an owner taps the key button next to them in 
 
 ### 3. Setting up from scratch (only for a new copy)
 
-Run `supabase/schema.sql` in the SQL Editor (safe to run again). Add two rows to `app_secrets`: `setup_code_sha256`, the SHA-256 hex of the setup code in capitals with dashes removed, and `server_key_sha256`, the SHA-256 hex of a long random server key. Then import the repo in Vercel with `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (the publishable key) and `IDEA_VAULT_SERVER_KEY` (that server key, as Sensitive). No Supabase secret key is needed, and email sign-in is not used.
+Run `supabase/schema.sql` in the SQL Editor (safe to run again). Add two rows to `app_secrets`: `setup_code_sha256`, the SHA-256 hex of the setup code in capitals with dashes removed, and `server_key_sha256`, the SHA-256 hex of a long random server key. Build with `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` (the publishable key) in `.env`, put the same two values in `wrangler.jsonc`, run `npx wrangler secret put IDEA_VAULT_SERVER_KEY` with that server key, then `npx wrangler deploy`. A second host such as Vercel can share the database with its own server key, stored as `server_key_cf_sha256` or `server_key_sha256`. No Supabase secret key is needed, and email sign-in is not used.
 
 ### 4. Connect Claude and Lovable (optional)
 
@@ -72,4 +72,4 @@ npm test         # encryption tests
 npm run build
 ```
 
-Code map: `src/lib` (crypto, store, push, images), `src/screens` (all screens), `api` (Vercel functions: notifications and the MCP server), `supabase/schema.sql` (tables, access rules, functions).
+Code map: `src/lib` (crypto, store, push, images), `src/screens` (all screens), `worker` (Cloudflare: notifications, push key and the MCP server), `server` (MCP logic shared with the Vercel functions in `api`), `supabase/schema.sql` (tables, access rules, functions).

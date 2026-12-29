@@ -13,5 +13,5 @@
     "types": ["vite/client", "vite-plugin-pwa/client", "node"],
     "noUnusedLocals": true
   },
-  "include": ["src", "api", "tests"]
+  "include": ["src", "api", "server", "tests"]
 }
