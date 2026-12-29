@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { BellRing, ClipboardPaste, Download, FileText, ImagePlus, Loader2, Mic, Pencil, Plus, Smile, Share, Square, Trash2, X } from 'lucide-react';
-import { addSticker, getKey, removeSticker, useVault } from '../lib/store';
-import { attachmentBlob, canRecord, clipboardImage, draftSticker, fileSize, MAX_VOICE_SECS, voiceMime, type Draft } from '../lib/files';
+import { BellRing, CircleHelp, ClipboardPaste, FolderArchive, Download, FileText, ImagePlus, Loader2, Mic, Pencil, Plus, Smile, Share, Square, Trash2, X } from 'lucide-react';
+import { addSticker, getKey, importStickers, removeSticker, useVault } from '../lib/store';
+import { attachmentBlob, canRecord, clipboardImage, draftSticker, fileSize, MAX_IMPORT, MAX_VOICE_SECS, stickersFromZip, voiceMime, type Draft } from '../lib/files';
 import { enablePush, pushState } from '../lib/push';
 import type { Attachment, Message, StickerRef } from '../lib/types';
 import { errText, Sheet, toast } from '../components/ui';
@@ -270,6 +270,9 @@ export function StickerTray({ open, onClose, onPick }: { open: boolean; onClose:
   const [edit, setEdit] = useState(false);
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const zipRef = useRef<HTMLInputElement>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [help, setHelp] = useState(false);
   const list = Object.values(stickers).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   async function add(blobs: Blob[]) {
@@ -285,6 +288,30 @@ export function StickerTray({ open, onClose, onPick }: { open: boolean; onClose:
       toast(errText(x));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function fromZip(f: File) {
+    setBusy(true);
+    setNote('Opening the export');
+    try {
+      const { files, skipped } = await stickersFromZip(f, (n) => setNote(`Found ${n} sticker${n === 1 ? '' : 's'}`));
+      if (!files.length) {
+        toast(skipped ? 'No stickers in that export that this app can use.' : "No stickers in that export. Send the stickers into the chat first, then export it again with media.");
+        return;
+      }
+      const take = files.slice(0, MAX_IMPORT);
+      const r = await importStickers(take, (done, total) => setNote(`Encrypting ${Math.min(done + 1, total)} of ${total}`));
+      const parts = [`${r.added} sticker${r.added === 1 ? '' : 's'} added`];
+      if (r.dupes) parts.push(`${r.dupes} already here`);
+      if (r.failed) parts.push(`${r.failed} couldn't be read`);
+      if (files.length > take.length) parts.push(`stopped at ${MAX_IMPORT}, import again for more`);
+      toast(parts.join(', '));
+    } catch (x) {
+      toast(errText(x));
+    } finally {
+      setBusy(false);
+      setNote(null);
     }
   }
 
@@ -315,8 +342,32 @@ export function StickerTray({ open, onClose, onPick }: { open: boolean; onClose:
         <button className="btn secondary sm" disabled={busy} onClick={paste}>
           <ClipboardPaste size={15} /> Paste
         </button>
+        <button className="btn secondary sm" disabled={busy} onClick={() => zipRef.current?.click()}>
+          <FolderArchive size={15} /> Import WhatsApp export
+        </button>
+        <button className="btn ghost sm" onClick={() => setHelp(!help)}>
+          <CircleHelp size={15} /> How
+        </button>
         <input ref={fileRef} type="file" accept="image/png,image/webp,image/gif,image/jpeg,image/heic" multiple hidden onChange={(e) => { const f = Array.from(e.target.files || []); e.target.value = ''; if (f.length) add(f); }} />
+        <input ref={zipRef} type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) fromZip(f); }} />
       </div>
+      {note && <div className="tiny muted" style={{ marginBottom: 10 }}>{note}</div>}
+      {help && (
+        <div className="banner small" style={{ display: 'block', marginBottom: 12 }}>
+          <b>A whole WhatsApp pack</b>
+          <ol style={{ margin: '6px 0 10px', paddingLeft: 18 }}>
+            <li>In WhatsApp, make a group with just yourself, or use any chat.</li>
+            <li>Send it every sticker you want to keep.</li>
+            <li>Open the chat, tap its name, then Export Chat, then Attach Media.</li>
+            <li>Choose Save to Files.</li>
+            <li>Come back here, tap Import WhatsApp export and pick that .zip.</li>
+          </ol>
+          <b>One WhatsApp sticker</b>
+          <div style={{ margin: '4px 0 10px' }}>Touch and hold it in WhatsApp, tap Copy, then tap Paste here.</div>
+          <b>TikTok</b>
+          <div style={{ marginTop: 4 }}>TikTok has no way to save a sticker to your phone. Take a screenshot, open it in Photos, touch and hold the sticker until it lifts, tap Copy, then tap Paste here.</div>
+        </div>
+      )}
       <div className="sticker-scroll">
         {list.length > 0 && <div className="eyebrow" style={{ marginBottom: 6 }}>Ours</div>}
         {list.length > 0 && (

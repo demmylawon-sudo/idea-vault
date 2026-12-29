@@ -2,7 +2,7 @@ import { serveMcp, type Json } from '../server/mcp';
 import { Supa, type Env } from './supabase';
 import { generateVapidKeys, sendPush } from './webpush';
 
-type Target = { vapid_public: string | null; vapid_private: string | null; subs: { endpoint: string; p256dh: string; auth: string }[] };
+type Target = { vapid_public: string | null; vapid_private: string | null; subs: { endpoint: string; p256dh: string; auth: string; user_id?: string }[] };
 
 const json = (status: number, body?: unknown, headers: Record<string, string> = {}) =>
   new Response(body === undefined ? null : JSON.stringify(body), {
@@ -62,17 +62,24 @@ async function notify(req: Request, env: Env) {
       : { title: name, body: r.kind === 'project' ? 'Added a new project' : 'Added a new idea', url: `/item/${id}`, tag: `entry-${id}` };
 
   let sent = 0;
+  const reached = new Set<string>();
   await Promise.all(
     target.subs.map(async (s) => {
       try {
         const status = await sendPush(s, JSON.stringify(payload), keys, { ttl: 60 * 60 * 24, urgency: 'normal' });
-        if (status >= 200 && status < 300) sent++;
+        if (status >= 200 && status < 300) {
+          sent++;
+          if (s.user_id) reached.add(s.user_id);
+        }
         else if (status === 404 || status === 410) await server.rpc('push_drop', { p_key: env.IDEA_VAULT_SERVER_KEY, p_endpoint: s.endpoint });
       } catch {
         return;
       }
     }),
   );
+  if (kind === 'message' && reached.size) {
+    await server.rpc('push_delivered', { p_key: env.IDEA_VAULT_SERVER_KEY, p_message: id, p_users: [...reached] }).catch(() => null);
+  }
   return json(200, { sent });
 }
 

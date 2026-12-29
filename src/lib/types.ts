@@ -56,10 +56,15 @@ export type Message = {
   files?: Attachment[];
   sticker?: StickerRef;
   broken?: boolean;
+  pending?: boolean;
 };
 
 export type StickerRef = { builtin?: string; path?: string; iv?: string; type?: string };
-export type Sticker = { id: string; path: string; iv: string; type: string; createdBy: string; createdAt: string };
+export type Sticker = { id: string; path: string; iv: string; type: string; h?: string; createdBy: string; createdAt: string };
+export type Reaction = { id: string; messageId: string; userId: string; emoji: string; createdAt: string };
+export type ReadMark = { channel: string; userId: string; delivered: string | null; seen: string | null };
+export type Avatar = { id: string; userId: string; path: string; iv: string; type: string; updatedAt: string };
+export type Receipt = 'pending' | 'sent' | 'delivered' | 'seen';
 
 export type Attachment = { path: string; iv: string; name: string; type: string; size: number; kind: 'image' | 'audio' | 'file'; w?: number; h?: number; secs?: number };
 

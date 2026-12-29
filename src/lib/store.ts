@@ -3,9 +3,9 @@ import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase, configured } from './supabase';
 import { b64, checkVerifier, deriveKey, makeVerifier, newKdf, open, openBytes, passphraseBits, passphraseVariants, seal, sealBytes, newConnectorKey, sha256Hex, tidyPassphrase, unb64, type Kdf, type Sealed } from './crypto';
 import { BUCKET } from './images';
-import { moveSealed, removeFiles, uploadDraft, type Draft } from './files';
+import { bytesHash, draftSticker, moveSealed, removeFiles, uploadDraft, type Draft } from './files';
 import { forgetKeys, loadKey, saveKey } from './keystore';
-import { blankEntry, type Attachment, type Entry, type Sticker, type StickerRef, type ImageRef, type EntryData, type Invite, type Kind, type Member, type Message, type Role, type UpdateNote, type Vault } from './types';
+import { blankEntry, type Attachment, type Avatar, type Entry, type Reaction, type ReadMark, type Receipt, type Sticker, type StickerRef, type ImageRef, type EntryData, type Invite, type Kind, type Member, type Message, type Role, type UpdateNote, type Vault } from './types';
 
 export type Phase = 'boot' | 'unconfigured' | 'signedOut' | 'setup' | 'notInvited' | 'locked' | 'loading' | 'ready';
 
@@ -29,6 +29,9 @@ type State = {
   updates: Record<string, UpdateNote>;
   messages: Record<string, Message>;
   stickers: Record<string, Sticker>;
+  reactions: Record<string, Reaction>;
+  reads: Record<string, ReadMark>;
+  avatars: Record<string, Avatar>;
   tokens: ConnectorToken[];
   online: boolean;
   error: string | null;
@@ -48,6 +51,9 @@ let state: State = {
   updates: {},
   messages: {},
   stickers: {},
+  reactions: {},
+  reads: {},
+  avatars: {},
   tokens: [],
   online: true,
   error: null,
@@ -92,7 +98,7 @@ async function relock(v?: { kdf: Kdf; verifier: Sealed }) {
   key = null;
   await forgetKeys();
   teardown();
-  set({ phase: 'locked', vault: { ...cur, kdf: next.kdf, verifier: next.verifier }, entries: {}, updates: {}, messages: {}, stickers: {}, notice: 'The vault passphrase was changed. Enter the new one to unlock.' });
+  set({ phase: 'locked', vault: { ...cur, kdf: next.kdf, verifier: next.verifier }, entries: {}, updates: {}, messages: {}, stickers: {}, reactions: {}, reads: {}, avatars: {}, notice: 'The vault passphrase was changed. Enter the new one to unlock.' });
 }
 
 async function guard<T extends { error: { message: string } | null }>(res: T): Promise<T> {
@@ -156,9 +162,9 @@ type StickerRow = { id: string; vault_id: string; iv: string; ct: string; create
 
 async function stickerFromRow(r: StickerRow): Promise<Sticker | null> {
   try {
-    const body = await open<{ path: string; iv: string; type: string }>(key!, { iv: r.iv, ct: r.ct }, `stickers:${r.id}`);
+    const body = await open<{ path: string; iv: string; type: string; h?: string }>(key!, { iv: r.iv, ct: r.ct }, `stickers:${r.id}`);
     if (typeof body.path !== 'string' || !body.path.startsWith(`${r.vault_id}/`)) return null;
-    return { id: r.id, path: body.path, iv: body.iv, type: body.type || 'image/png', createdBy: r.created_by, createdAt: r.created_at };
+    return { id: r.id, path: body.path, iv: body.iv, type: body.type || 'image/png', ...(typeof body.h === 'string' ? { h: body.h } : {}), createdBy: r.created_by, createdAt: r.created_at };
   } catch {
     return null;
   }
@@ -172,6 +178,35 @@ async function messageFromRow(r: MessageRow): Promise<Message> {
     return { id: r.id, channel: r.channel, text: String(body.text || ''), replyTo: body.replyTo, ...(files.length ? { files } : {}), ...(sticker ? { sticker } : {}), sender: r.sender, createdAt: r.created_at };
   } catch {
     return { id: r.id, channel: r.channel, text: 'This message could not be unlocked.', sender: r.sender, createdAt: r.created_at, broken: true };
+  }
+}
+
+type ReactionRow = { id: string; vault_id: string; message_id: string; user_id: string; iv: string; ct: string; created_at: string };
+type ReadRow = { channel: string; user_id: string; delivered_upto: string | null; seen_upto: string | null };
+type AvatarRow = { id: string; vault_id: string; user_id: string; iv: string; ct: string; updated_at: string };
+
+export const readKey = (channel: string, userId: string) => `${channel}|${userId}`;
+export const ts = (s: string | null | undefined) => (s ? Date.parse(s.replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1').replace(/([+-]\d\d)$/, '$1:00')) : NaN);
+
+async function reactionFromRow(r: ReactionRow): Promise<Reaction | null> {
+  try {
+    const b = await open<{ e: string; m: string }>(key!, { iv: r.iv, ct: r.ct }, `reactions:${r.id}`);
+    if (b.m !== r.message_id || typeof b.e !== 'string' || !b.e || b.e.length > 16) return null;
+    return { id: r.id, messageId: r.message_id, userId: r.user_id, emoji: b.e, createdAt: r.created_at };
+  } catch {
+    return null;
+  }
+}
+
+const readFromRow = (r: ReadRow): ReadMark => ({ channel: r.channel, userId: r.user_id, delivered: r.delivered_upto, seen: r.seen_upto });
+
+async function avatarFromRow(r: AvatarRow): Promise<Avatar | null> {
+  try {
+    const b = await open<{ path: string; iv: string; type: string }>(key!, { iv: r.iv, ct: r.ct }, `avatars:${r.id}`);
+    if (typeof b.path !== 'string' || !b.path.startsWith(`${r.vault_id}/`) || typeof b.iv !== 'string') return null;
+    return { id: r.id, userId: r.user_id, path: b.path, iv: b.iv, type: b.type || 'image/jpeg', updatedAt: r.updated_at };
+  } catch {
+    return null;
   }
 }
 
@@ -203,7 +238,7 @@ async function onSession(session: Session | null) {
   if (!session) {
     teardown();
     key = null;
-    return set({ phase: 'signedOut', session: null, userId: null, username: null, vault: null, me: null, entries: {}, updates: {}, messages: {}, stickers: {}, members: [] });
+    return set({ phase: 'signedOut', session: null, userId: null, username: null, vault: null, me: null, entries: {}, updates: {}, messages: {}, stickers: {}, reactions: {}, reads: {}, avatars: {}, members: [] });
   }
   set({ session, userId: session.user.id, username: String(session.user.user_metadata?.username || session.user.email?.split('@')[0] || '') || null });
   await findVault();
@@ -307,7 +342,7 @@ export async function lock() {
   key = null;
   await forgetKeys();
   teardown();
-  set({ phase: 'locked', entries: {}, updates: {}, messages: {}, stickers: {} });
+  set({ phase: 'locked', entries: {}, updates: {}, messages: {}, stickers: {}, reactions: {}, reads: {}, avatars: {} });
 }
 
 async function loadAll() {
@@ -319,7 +354,7 @@ async function loadAll() {
 
 async function refreshAll() {
   const vid = state.vault!.id;
-  const [e, u, m, mem, inv, tok, st] = await Promise.all([
+  const [e, u, m, mem, inv, tok, st, rx, rd, av] = await Promise.all([
     supabase.from('entries').select('*').eq('vault_id', vid),
     supabase.from('updates').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(2000),
     supabase.from('messages').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(1500),
@@ -327,6 +362,9 @@ async function refreshAll() {
     supabase.from('invites').select('id, label, role, created_at, expires_at').eq('vault_id', vid).gt('expires_at', new Date().toISOString()),
     supabase.from('connector_tokens').select('id, label, created_at, last_used_at').eq('vault_id', vid),
     supabase.from('stickers').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(500),
+    supabase.from('reactions').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(5000),
+    supabase.from('chat_reads').select('channel, user_id, delivered_upto, seen_upto').eq('vault_id', vid),
+    supabase.from('avatars').select('*').eq('vault_id', vid),
   ]);
   const err = e.error || u.error || m.error || mem.error;
   if (err) {
@@ -341,6 +379,12 @@ async function refreshAll() {
   for (const x of await Promise.all((m.data as MessageRow[]).map(messageFromRow))) messages[x.id] = x;
   const stickers: Record<string, Sticker> = {};
   for (const x of await Promise.all(((st.data || []) as StickerRow[]).map(stickerFromRow))) if (x) stickers[x.id] = x;
+  const reactions: Record<string, Reaction> = {};
+  for (const x of await Promise.all(((rx.data || []) as ReactionRow[]).map(reactionFromRow))) if (x && messages[x.messageId]) reactions[x.id] = x;
+  const reads: Record<string, ReadMark> = {};
+  for (const r of (rd.data || []) as ReadRow[]) reads[readKey(r.channel, r.user_id)] = readFromRow(r);
+  const avatars: Record<string, Avatar> = {};
+  for (const x of await Promise.all(((av.data || []) as AvatarRow[]).map(avatarFromRow))) if (x) avatars[x.userId] = x;
   const members = (mem.data || []).map(memberFromRow);
   const me = members.find((x) => x.userId === state.userId) || state.me;
   if (!me) {
@@ -352,12 +396,78 @@ async function refreshAll() {
     updates,
     messages,
     stickers,
+    reactions,
+    reads,
+    avatars,
     members,
     me,
     invites: (inv.data || []).map((r) => ({ id: r.id, label: r.label, role: r.role as Role, createdAt: r.created_at, expiresAt: r.expires_at })),
     tokens: (tok.data || []).map((r) => ({ id: r.id, label: r.label, createdAt: r.created_at, lastUsedAt: r.last_used_at })),
     error: null,
   });
+  queueDelivered();
+}
+
+const marks: Record<string, { d?: number; s?: number }> = {};
+let deliverTimer: ReturnType<typeof setTimeout> | null = null;
+
+function latestFromOthers(channel?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const m of Object.values(state.messages)) {
+    if (m.sender === state.userId || m.pending || (channel && m.channel !== channel)) continue;
+    if (!out[m.channel] || ts(m.createdAt) > ts(out[m.channel])) out[m.channel] = m.createdAt;
+  }
+  return out;
+}
+
+function queueDelivered() {
+  if (deliverTimer) clearTimeout(deliverTimer);
+  deliverTimer = setTimeout(() => {
+    deliverTimer = null;
+    flushMarks('d').catch(() => {});
+  }, 400);
+}
+
+async function flushMarks(kind: 'd' | 's', channel?: string) {
+  const v = state.vault;
+  const me = state.userId;
+  if (!v || !me || !key) return;
+  for (const [c, at] of Object.entries(latestFromOthers(channel))) {
+    const t = ts(at);
+    const mine = state.reads[readKey(c, me)];
+    const have = Math.max(ts(kind === 'd' ? mine?.delivered : mine?.seen) || 0, marks[c]?.[kind] || 0);
+    if (have >= t) continue;
+    marks[c] = { ...marks[c], [kind]: t };
+    const { error } = await supabase.rpc('mark_chat', { p_vault: v.id, p_channel: c, ...(kind === 'd' ? { p_delivered: at } : { p_seen: at }) });
+    if (error) marks[c] = { ...marks[c], [kind]: 0 };
+  }
+}
+
+export function markSeen(channel: string) {
+  if (document.visibilityState !== 'visible') return;
+  flushMarks('s', channel).catch(() => {});
+}
+
+export function receiptOf(m: { sender: string; createdAt: string; channel: string; pending?: boolean }, s: Pick<State, 'members' | 'reads'>): Receipt {
+  if (m.pending) return 'pending';
+  const others = s.members.filter((x) => x.userId !== m.sender);
+  if (!others.length) return 'sent';
+  const t = ts(m.createdAt);
+  const marks = others.map((x) => s.reads[readKey(m.channel, x.userId)]);
+  if (marks.every((r) => r && ts(r.seen) >= t)) return 'seen';
+  if (marks.every((r) => r && Math.max(ts(r.delivered) || 0, ts(r.seen) || 0) >= t)) return 'delivered';
+  return 'sent';
+}
+
+export function receiptsByPerson(m: Message, s: Pick<State, 'members' | 'reads'>): { userId: string; state: 'seen' | 'delivered' | 'sent' }[] {
+  const t = ts(m.createdAt);
+  return s.members
+    .filter((x) => x.userId !== m.sender)
+    .map((x) => {
+      const r = s.reads[readKey(m.channel, x.userId)];
+      const st: 'seen' | 'delivered' | 'sent' = r && ts(r.seen) >= t ? 'seen' : r && Math.max(ts(r.delivered) || 0, ts(r.seen) || 0) >= t ? 'delivered' : 'sent';
+      return { userId: x.userId, state: st };
+    });
 }
 
 function teardown() {
@@ -389,6 +499,41 @@ function subscribe() {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `vault_id=eq.${vid}` }, async (p) => {
       const x = await messageFromRow(p.new as MessageRow);
       set((s) => ({ messages: { ...s.messages, [x.id]: x } }));
+      if (x.sender !== state.userId) queueDelivered();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'reactions', filter: `vault_id=eq.${vid}` }, async (p) => {
+      if (p.eventType === 'DELETE') return;
+      const x = await reactionFromRow(p.new as ReactionRow);
+      if (x) set((s) => ({ reactions: { ...s.reactions, [x.id]: x } }));
+    })
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'reactions' }, (p) => {
+      const id = (p.old as { id: string }).id;
+      set((s) => {
+        if (!s.reactions[id]) return {};
+        const reactions = { ...s.reactions };
+        delete reactions[id];
+        return { reactions };
+      });
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_reads', filter: `vault_id=eq.${vid}` }, (p) => {
+      if (p.eventType === 'DELETE') return;
+      const r = readFromRow(p.new as ReadRow);
+      set((s) => ({ reads: { ...s.reads, [readKey(r.channel, r.userId)]: r } }));
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'avatars', filter: `vault_id=eq.${vid}` }, async (p) => {
+      if (p.eventType === 'DELETE') return;
+      const x = await avatarFromRow(p.new as AvatarRow);
+      if (x) set((s) => ({ avatars: { ...s.avatars, [x.userId]: x } }));
+    })
+    .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'avatars' }, (p) => {
+      const id = (p.old as { id: string }).id;
+      set((s) => {
+        const hit = Object.values(s.avatars).find((a) => a.id === id);
+        if (!hit) return {};
+        const avatars = { ...s.avatars };
+        delete avatars[hit.userId];
+        return { avatars };
+      });
     })
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, (p) => {
       const id = (p.old as { id: string }).id;
@@ -510,6 +655,25 @@ export async function deleteUpdate(id: string) {
   await supabase.from('updates').delete().eq('id', id);
 }
 
+async function commitMessage(row: Record<string, unknown>, msg: Message): Promise<unknown> {
+  set((s) => ({ messages: { ...s.messages, [msg.id]: msg } }));
+  try {
+    const res = await guard(await supabase.from('messages').insert(row).select('created_at').single());
+    if (res.error) return res.error;
+    const at = (res.data as { created_at: string } | null)?.created_at;
+    set((s) => {
+      const cur = s.messages[msg.id];
+      if (!cur || !cur.pending) return {};
+      const next: Message = { ...cur, createdAt: at || cur.createdAt };
+      delete next.pending;
+      return { messages: { ...s.messages, [msg.id]: next } };
+    });
+    return null;
+  } catch (x) {
+    return x;
+  }
+}
+
 export async function sendMessage(channelId: string, text: string, replyTo?: string, drafts: Draft[] = [], progress: (done: number, total: number) => void = () => {}) {
   const id = crypto.randomUUID();
   const vaultId = state.vault!.id;
@@ -530,15 +694,8 @@ export async function sendMessage(channelId: string, text: string, replyTo?: str
     throw new Error('The vault passphrase was changed. Unlock again and resend.');
   }
   const sealed = await seal(sealKey, { text, ...(replyTo ? { replyTo } : {}), ...(files.length ? { files } : {}) }, `messages:${id}`);
-  const msg: Message = { id, channel: channelId, text, replyTo, ...(files.length ? { files } : {}), sender: state.userId!, createdAt: new Date().toISOString() };
-  set((s) => ({ messages: { ...s.messages, [id]: msg } }));
-  let failed: unknown = null;
-  try {
-    const { error } = await guard(await supabase.from('messages').insert({ id, vault_id: vaultId, channel: channelId, kid: kid(), ...sealed }));
-    failed = error;
-  } catch (x) {
-    failed = x;
-  }
+  const msg: Message = { id, channel: channelId, text, replyTo, ...(files.length ? { files } : {}), sender: state.userId!, createdAt: new Date().toISOString(), pending: true };
+  const failed = await commitMessage({ id, vault_id: vaultId, channel: channelId, kid: kid(), ...sealed }, msg);
   if (failed) {
     set((s) => {
       const messages = { ...s.messages };
@@ -555,9 +712,8 @@ export async function sendSticker(channelId: string, sticker: StickerRef) {
   const id = crypto.randomUUID();
   const ref: StickerRef = sticker.builtin ? { builtin: sticker.builtin } : { path: sticker.path, iv: sticker.iv, type: sticker.type };
   const sealed = await seal(key!, { text: '', sticker: ref }, `messages:${id}`);
-  const msg: Message = { id, channel: channelId, text: '', sticker: ref, sender: state.userId!, createdAt: new Date().toISOString() };
-  set((s) => ({ messages: { ...s.messages, [id]: msg } }));
-  const { error } = await guard(await supabase.from('messages').insert({ id, vault_id: state.vault!.id, channel: channelId, kid: kid(), ...sealed }));
+  const msg: Message = { id, channel: channelId, text: '', sticker: ref, sender: state.userId!, createdAt: new Date().toISOString(), pending: true };
+  const error = await commitMessage({ id, vault_id: state.vault!.id, channel: channelId, kid: kid(), ...sealed }, msg);
   if (error) {
     set((s) => {
       const messages = { ...s.messages };
@@ -569,13 +725,13 @@ export async function sendSticker(channelId: string, sticker: StickerRef) {
   notify('message', id);
 }
 
-export async function addSticker(d: Draft): Promise<Sticker> {
+export async function addSticker(d: Draft, h?: string): Promise<Sticker> {
   const vaultId = state.vault!.id;
   const sealKey = key!;
   const file = await uploadDraft(sealKey, vaultId, d);
   const id = crypto.randomUUID();
-  const sealed = await seal(sealKey, { path: file.path, iv: file.iv, type: file.type }, `stickers:${id}`);
-  const st: Sticker = { id, path: file.path, iv: file.iv, type: file.type, createdBy: state.userId!, createdAt: new Date().toISOString() };
+  const sealed = await seal(sealKey, { path: file.path, iv: file.iv, type: file.type, ...(h ? { h } : {}) }, `stickers:${id}`);
+  const st: Sticker = { id, path: file.path, iv: file.iv, type: file.type, ...(h ? { h } : {}), createdBy: state.userId!, createdAt: new Date().toISOString() };
   let failed: unknown = null;
   try {
     const { error } = await guard(await supabase.from('stickers').insert({ id, vault_id: vaultId, kid: kid(), ...sealed }));
@@ -589,6 +745,32 @@ export async function addSticker(d: Draft): Promise<Sticker> {
   }
   set((s) => ({ stickers: { ...s.stickers, [id]: st } }));
   return st;
+}
+
+export async function importStickers(files: { name: string; blob: Blob }[], progress: (done: number, total: number) => void = () => {}): Promise<{ added: number; dupes: number; failed: number }> {
+  const seen = new Set(Object.values(state.stickers).map((x) => x.h).filter(Boolean) as string[]);
+  let added = 0;
+  let dupes = 0;
+  let failed = 0;
+  for (let i = 0; i < files.length; i++) {
+    progress(i, files.length);
+    try {
+      const h = await bytesHash(files[i].blob);
+      if (seen.has(h)) {
+        dupes++;
+        continue;
+      }
+      const d = await draftSticker(files[i].blob, files[i].name);
+      await addSticker(d, h);
+      seen.add(h);
+      added++;
+    } catch (x) {
+      if (x instanceof Error && x.message.includes('passphrase')) throw x;
+      failed++;
+    }
+  }
+  progress(files.length, files.length);
+  return { added, dupes, failed };
 }
 
 export async function removeSticker(id: string) {
@@ -610,10 +792,95 @@ export async function deleteMessage(id: string) {
   set((s) => {
     const messages = { ...s.messages };
     delete messages[id];
-    return { messages };
+    const reactions = { ...s.reactions };
+    for (const r of Object.values(reactions)) if (r.messageId === id) delete reactions[r.id];
+    return { messages, reactions };
   });
   await supabase.from('messages').delete().eq('id', id);
   await removeFiles(paths).catch(() => {});
+}
+
+export async function react(messageId: string, emoji: string | null, retry = true): Promise<void> {
+  const me = state.userId!;
+  const cur = Object.values(state.reactions).find((r) => r.messageId === messageId && r.userId === me);
+  const drop = (id: string) =>
+    set((s) => {
+      const reactions = { ...s.reactions };
+      delete reactions[id];
+      return { reactions };
+    });
+  const put = (r: Reaction) => set((s) => ({ reactions: { ...s.reactions, [r.id]: r } }));
+  if (!emoji || cur?.emoji === emoji) {
+    if (!cur) return;
+    drop(cur.id);
+    const { error } = await supabase.from('reactions').delete().eq('id', cur.id);
+    if (error) {
+      put(cur);
+      throw error;
+    }
+    return;
+  }
+  const e = emoji.slice(0, 16);
+  if (cur) {
+    const sealed = await seal(key!, { e, m: messageId }, `reactions:${cur.id}`);
+    put({ ...cur, emoji: e });
+    const { error } = await guard(await supabase.from('reactions').update({ kid: kid(), ...sealed }).eq('id', cur.id));
+    if (error) {
+      put(cur);
+      throw error;
+    }
+    return;
+  }
+  const id = crypto.randomUUID();
+  const sealed = await seal(key!, { e, m: messageId }, `reactions:${id}`);
+  put({ id, messageId, userId: me, emoji: e, createdAt: new Date().toISOString() });
+  const { error } = await guard(await supabase.from('reactions').insert({ id, vault_id: state.vault!.id, message_id: messageId, kid: kid(), ...sealed }));
+  if (error) {
+    drop(id);
+    if (error.code === '23505' && retry) {
+      await refreshAll();
+      return react(messageId, emoji, false);
+    }
+    throw error;
+  }
+}
+
+export async function setAvatar(d: Draft | null) {
+  const v = state.vault!;
+  const me = state.userId!;
+  const cur = state.avatars[me];
+  if (!d) {
+    if (!cur) return;
+    const { error } = await supabase.from('avatars').delete().eq('id', cur.id);
+    if (error) throw error;
+    set((s) => {
+      const avatars = { ...s.avatars };
+      delete avatars[me];
+      return { avatars };
+    });
+    await removeFiles([cur.path]).catch(() => {});
+    return;
+  }
+  const sealKey = key!;
+  const file = await uploadDraft(sealKey, v.id, d);
+  const id = cur?.id || crypto.randomUUID();
+  const sealed = await seal(sealKey, { path: file.path, iv: file.iv, type: file.type }, `avatars:${id}`);
+  const now = new Date().toISOString();
+  let failed: unknown = null;
+  try {
+    const res = await guard(
+      cur ? await supabase.from('avatars').update({ kid: kid(), updated_at: now, ...sealed }).eq('id', id) : await supabase.from('avatars').insert({ id, vault_id: v.id, kid: kid(), ...sealed }),
+    );
+    failed = res.error;
+  } catch (x) {
+    failed = x;
+  }
+  if (failed) {
+    await removeFiles([file.path]).catch(() => {});
+    throw failed;
+  }
+  set((s) => ({ avatars: { ...s.avatars, [me]: { id, userId: me, path: file.path, iv: file.iv, type: file.type, updatedAt: now } } }));
+  if (cur) await removeFiles([cur.path]).catch(() => {});
 }
 
 export async function invite(label: string, role: Role = 'member'): Promise<string> {
@@ -741,18 +1008,22 @@ export async function changePassphrase(current: string, next: string, remember: 
 
 async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey: CryptoKey, verifier: Sealed, remember: boolean, progress: (label: string) => void) {
   progress('Reading everything in the vault');
-  const [e, u, m, st] = await Promise.all([
+  const [e, u, m, st, rx, av] = await Promise.all([
     supabase.from('entries').select('id, open, plain, iv, ct').eq('vault_id', v.id),
     supabase.from('updates').select('id, iv, ct').eq('vault_id', v.id).is('plain', null),
     supabase.from('messages').select('id, iv, ct').eq('vault_id', v.id),
     supabase.from('stickers').select('id, iv, ct').eq('vault_id', v.id),
+    supabase.from('reactions').select('id, iv, ct').eq('vault_id', v.id),
+    supabase.from('avatars').select('id, iv, ct').eq('vault_id', v.id),
   ]);
-  const readErr = e.error || u.error || m.error || st.error;
+  const readErr = e.error || u.error || m.error || st.error || rx.error || av.error;
   if (readErr) throw readErr;
   const entryRows = (e.data || []) as { id: string; open: boolean; plain: Partial<EntryData> | null; iv: string | null; ct: string | null }[];
   const updateRows = (u.data || []) as { id: string; iv: string; ct: string }[];
   const messageRows = (m.data || []) as { id: string; iv: string; ct: string }[];
   const stickerRows = (st.data || []) as { id: string; iv: string; ct: string }[];
+  const reactionRows = (rx.data || []) as { id: string; iv: string; ct: string }[];
+  const avatarRows = (av.data || []) as { id: string; iv: string; ct: string }[];
 
   progress('Locking it all with the new passphrase');
   const fail = (what: string) => new Error(`${what} could not be unlocked with the current passphrase, so nothing was changed.`);
@@ -861,6 +1132,29 @@ async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey:
       stickers.push({ id: r.id, prev: r.ct, ...(await seal(newKey, next, `stickers:${r.id}`)) });
     }
 
+    const reactions: Record<string, unknown>[] = [];
+    for (const r of reactionRows) {
+      let body: unknown;
+      try {
+        body = await open(oldKey, r, `reactions:${r.id}`);
+      } catch {
+        throw fail('A reaction');
+      }
+      reactions.push({ id: r.id, prev: r.ct, ...(await seal(newKey, body, `reactions:${r.id}`)) });
+    }
+
+    const avatars: Record<string, unknown>[] = [];
+    for (const r of avatarRows) {
+      let body: { path: string; iv: string; type: string };
+      try {
+        body = await open(oldKey, r, `avatars:${r.id}`);
+      } catch {
+        throw fail('A profile picture');
+      }
+      const next = typeof body.path === 'string' && body.path.startsWith(`${v.id}/`) ? { ...body, ...(await move(body.path, body.iv, 'A profile picture')) } : body;
+      avatars.push({ id: r.id, prev: r.ct, ...(await seal(newKey, next, `avatars:${r.id}`)) });
+    }
+
     progress('Saving');
     const { error } = await supabase.rpc('rekey_vault', {
       p_vault: v.id,
@@ -871,6 +1165,8 @@ async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey:
       p_updates: updates,
       p_messages: messages,
       p_stickers: stickers,
+      p_reactions: reactions,
+      p_avatars: avatars,
     });
     if (error) throw new Error(/changed_elsewhere/.test(error.message) ? 'Something was added or changed while this ran. Nothing was changed, so try again.' : error.message);
   } catch (x) {

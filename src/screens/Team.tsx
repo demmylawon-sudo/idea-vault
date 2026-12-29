@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
-import { Bell, Bot, Copy, Crown, KeyRound, Lock, LockKeyhole, LogOut, Plus, Share, ShieldCheck, Smartphone, Sparkles, Trash2, UserPlus, X } from 'lucide-react';
-import { cancelInvite, changePassphrase, changePassword, createConnectorKey, invite, lock, removeMember, renameVault, resetMemberPassword, revokeConnectorKey, setDisplayName, setRole, signOut, useVault } from '../lib/store';
+import { useEffect, useRef, useState } from 'react';
+import { Bell, Bot, Camera, Copy, Crown, Loader2, KeyRound, Lock, LockKeyhole, LogOut, Plus, Share, ShieldCheck, Smartphone, Sparkles, Trash2, UserPlus, X } from 'lucide-react';
+import { setAvatar, cancelInvite, changePassphrase, changePassword, createConnectorKey, invite, lock, removeMember, renameVault, resetMemberPassword, revokeConnectorKey, setDisplayName, setRole, signOut, useVault } from '../lib/store';
 import type { Member } from '../lib/types';
 import { disablePush, enablePush, isIOS, isStandalone, pushState } from '../lib/push';
 import { Avatar, copyText, errText, PassphraseField, Sheet, timeAgo, toast, Toggle } from '../components/ui';
+import { avatarDraft } from '../lib/files';
 import { passphraseBits, suggestPassphrase, tidyPassphrase } from '../lib/crypto';
 
 export function TeamScreen() {
@@ -26,6 +27,21 @@ export function TeamScreen() {
   const [keyOpen, setKeyOpen] = useState(false);
   const [installOpen, setInstallOpen] = useState(false);
   const [phraseOpen, setPhraseOpen] = useState(false);
+  const [picBusy, setPicBusy] = useState(false);
+  const hasPic = useVault((s) => !!(s.userId && s.avatars[s.userId]));
+  const picRef = useRef<HTMLInputElement>(null);
+
+  async function changePic(f: File | null) {
+    setPicBusy(true);
+    try {
+      await setAvatar(f ? await avatarDraft(f) : null);
+      toast(f ? 'Picture updated for everyone' : 'Picture removed');
+    } catch (x) {
+      toast(errText(x));
+    } finally {
+      setPicBusy(false);
+    }
+  }
 
   useEffect(() => {
     pushState().then(setPush).catch(() => setPush('unsupported'));
@@ -159,6 +175,21 @@ export function TeamScreen() {
           <h2>You</h2>
         </div>
         <div className="card stack">
+          <div className="avatar-edit">
+            <Avatar member={me} size="xl" />
+            <div className="stack" style={{ gap: 8 }}>
+              <button className="btn secondary sm" disabled={picBusy} onClick={() => picRef.current?.click()}>
+                {picBusy ? <Loader2 size={15} className="spin" /> : <Camera size={15} />} {hasPic ? 'Change picture' : 'Add a picture'}
+              </button>
+              {hasPic && (
+                <button className="btn ghost sm" disabled={picBusy} onClick={() => confirm('Remove your picture?') && changePic(null)}>
+                  <Trash2 size={15} /> Remove
+                </button>
+              )}
+            </div>
+            <input ref={picRef} type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0] || null; e.target.value = ''; if (f) changePic(f); }} />
+          </div>
+          <div className="tiny muted">Encrypted like everything else. Shows in chat and on this page for both of you.</div>
           <label className="field">
             <span>Your name</span>
             <div className="row">

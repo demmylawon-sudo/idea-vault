@@ -161,3 +161,88 @@ export async function clipboardImage(): Promise<Blob | null> {
   }
   return null;
 }
+
+export async function avatarDraft(file: Blob): Promise<Draft> {
+  if (!(file.type || 'image/').startsWith('image/')) throw new Error('Pick a photo for your picture.');
+  const bmp = await createImageBitmap(file).catch(() => {
+    throw new Error("That photo couldn't be read.");
+  });
+  const side = Math.min(bmp.width, bmp.height);
+  const size = Math.min(512, side);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  canvas.getContext('2d')!.drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, size, size);
+  bmp.close?.();
+  const blob: Blob = await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error("That photo couldn't be read."))), 'image/jpeg', 0.85));
+  return { blob, name: 'picture.jpg', type: 'image/jpeg', kind: 'image', w: size, h: size };
+}
+
+export async function bytesHash(b: Blob): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', await b.arrayBuffer()));
+  return Array.from(d.slice(0, 16), (x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+const STICKER_EXT: Record<string, string> = { webp: 'image/webp', png: 'image/png', gif: 'image/gif' };
+
+export const MAX_IMPORT = 200;
+
+export async function stickersFromZip(file: Blob, onFound: (n: number) => void = () => {}): Promise<{ files: { name: string; blob: Blob }[]; skipped: number }> {
+  const u16 = (v: DataView, o: number) => v.getUint16(o, true);
+  const u32 = (v: DataView, o: number) => v.getUint32(o, true);
+  const tailLen = Math.min(file.size, 65557);
+  const tail = new DataView(await file.slice(file.size - tailLen).arrayBuffer());
+  let eocd = -1;
+  for (let i = tail.byteLength - 22; i >= 0; i--) {
+    if (u32(tail, i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("That file isn't a zip that can be opened here.");
+  const count = u16(tail, eocd + 10);
+  const cdSize = u32(tail, eocd + 12);
+  const cdOff = u32(tail, eocd + 16);
+  if (cdOff === 0xffffffff || count === 0xffff) throw new Error('That export is too big to open here. Export a smaller chat with just the stickers.');
+  const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+  const dec = new TextDecoder();
+  const found: { name: string; type: string; method: number; comp: number; size: number; at: number }[] = [];
+  let skipped = 0;
+  for (let p = 0, n = 0; n < count && p + 46 <= cd.byteLength; n++) {
+    if (u32(cd, p) !== 0x02014b50) break;
+    const method = u16(cd, p + 10);
+    const comp = u32(cd, p + 20);
+    const size = u32(cd, p + 24);
+    const nl = u16(cd, p + 28);
+    const el = u16(cd, p + 30);
+    const cl = u16(cd, p + 32);
+    const at = u32(cd, p + 42);
+    const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nl));
+    p += 46 + nl + el + cl;
+    const base = name.split('/').pop() || '';
+    const ext = base.split('.').pop()?.toLowerCase() || '';
+    if (name.startsWith('__MACOSX') || base.startsWith('.') || !STICKER_EXT[ext]) continue;
+    if (ext !== 'webp' && !/sticker|stk-/i.test(base)) continue;
+    if (size > MAX_STICKER_BYTES || (method !== 0 && method !== 8)) {
+      skipped++;
+      continue;
+    }
+    found.push({ name: base, type: STICKER_EXT[ext], method, comp, size, at });
+  }
+  if (found.length > MAX_IMPORT) skipped += found.length - MAX_IMPORT;
+  const out: { name: string; blob: Blob }[] = [];
+  for (const f of found.slice(0, MAX_IMPORT)) {
+    try {
+      const lh = new DataView(await file.slice(f.at, f.at + 30).arrayBuffer());
+      if (u32(lh, 0) !== 0x04034b50) throw new Error();
+      const start = f.at + 30 + u16(lh, 26) + u16(lh, 28);
+      const raw = file.slice(start, start + f.comp);
+      const blob = f.method === 0 ? raw : await new Response(raw.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+      out.push({ name: f.name, blob: new Blob([blob], { type: f.type }) });
+      onFound(out.length);
+    } catch {
+      skipped++;
+    }
+  }
+  return { files: out, skipped };
+}

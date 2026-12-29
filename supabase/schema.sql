@@ -551,8 +551,146 @@ alter table public.stickers replica identity full;
 
 update storage.buckets set file_size_limit = 27262976 where id = 'vault-files';
 
+create table if not exists public.reactions (
+  id uuid primary key,
+  vault_id uuid not null references public.vaults(id) on delete cascade,
+  message_id uuid not null references public.messages(id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users(id),
+  iv text not null,
+  ct text not null,
+  kid text,
+  created_at timestamptz not null default now(),
+  unique (message_id, user_id)
+);
+create index if not exists reactions_vault_idx on public.reactions(vault_id);
+create index if not exists reactions_user_idx on public.reactions(user_id);
+alter table public.reactions enable row level security;
+revoke all on public.reactions from anon;
+revoke update on public.reactions from authenticated;
+grant select, insert, delete on public.reactions to authenticated;
+grant update (iv, ct, kid) on public.reactions to authenticated;
+drop policy if exists reactions_read on public.reactions;
+create policy reactions_read on public.reactions for select to authenticated using (private.is_member(vault_id));
+drop policy if exists reactions_insert on public.reactions;
+create policy reactions_insert on public.reactions for insert to authenticated with check (
+  private.is_member(vault_id) and user_id = (select auth.uid())
+  and exists (select 1 from public.messages m where m.id = message_id and m.vault_id = reactions.vault_id));
+drop policy if exists reactions_update on public.reactions;
+create policy reactions_update on public.reactions for update to authenticated using (user_id = (select auth.uid()) and private.is_member(vault_id)) with check (user_id = (select auth.uid()));
+drop policy if exists reactions_delete on public.reactions;
+create policy reactions_delete on public.reactions for delete to authenticated using (user_id = (select auth.uid()));
+drop trigger if exists reactions_kid on public.reactions;
+create trigger reactions_kid before insert or update on public.reactions for each row execute function private.check_kid();
+do $$ begin
+  begin alter publication supabase_realtime add table public.reactions; exception when others then null; end;
+end $$;
+alter table public.reactions replica identity full;
+
+create table if not exists public.avatars (
+  id uuid primary key,
+  vault_id uuid not null references public.vaults(id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  iv text not null,
+  ct text not null,
+  kid text,
+  updated_at timestamptz not null default now(),
+  unique (vault_id, user_id)
+);
+create index if not exists avatars_user_idx on public.avatars(user_id);
+alter table public.avatars enable row level security;
+revoke all on public.avatars from anon;
+revoke update on public.avatars from authenticated;
+grant select, insert, delete on public.avatars to authenticated;
+grant update (iv, ct, kid, updated_at) on public.avatars to authenticated;
+drop policy if exists avatars_read on public.avatars;
+create policy avatars_read on public.avatars for select to authenticated using (private.is_member(vault_id));
+drop policy if exists avatars_insert on public.avatars;
+create policy avatars_insert on public.avatars for insert to authenticated with check (private.is_member(vault_id) and user_id = (select auth.uid()));
+drop policy if exists avatars_update on public.avatars;
+create policy avatars_update on public.avatars for update to authenticated using (user_id = (select auth.uid()) and private.is_member(vault_id)) with check (user_id = (select auth.uid()));
+drop policy if exists avatars_delete on public.avatars;
+create policy avatars_delete on public.avatars for delete to authenticated using (user_id = (select auth.uid()));
+drop trigger if exists avatars_kid on public.avatars;
+create trigger avatars_kid before insert or update on public.avatars for each row execute function private.check_kid();
+do $$ begin
+  begin alter publication supabase_realtime add table public.avatars; exception when others then null; end;
+end $$;
+alter table public.avatars replica identity full;
+
+create table if not exists public.chat_reads (
+  vault_id uuid not null references public.vaults(id) on delete cascade,
+  channel text not null check (char_length(channel) <= 64),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  delivered_upto timestamptz,
+  seen_upto timestamptz,
+  updated_at timestamptz not null default now(),
+  primary key (vault_id, channel, user_id)
+);
+create index if not exists chat_reads_user_idx on public.chat_reads(user_id);
+alter table public.chat_reads enable row level security;
+revoke all on public.chat_reads from anon, authenticated;
+grant select on public.chat_reads to authenticated;
+drop policy if exists chat_reads_read on public.chat_reads;
+create policy chat_reads_read on public.chat_reads for select to authenticated using (private.is_member(vault_id));
+do $$ begin
+  begin alter publication supabase_realtime add table public.chat_reads; exception when others then null; end;
+end $$;
+
+create or replace function private.bump_read(p_vault uuid, p_channel text, p_user uuid, p_delivered timestamptz, p_seen timestamptz)
+returns void language plpgsql security definer set search_path = public as $$
+declare d timestamptz := case when coalesce(p_delivered, p_seen) is null then null else least(greatest(p_delivered, p_seen), now()) end; s timestamptz := case when p_seen is null then null else least(p_seen, now()) end;
+begin
+  if d is null and s is null then return; end if;
+  insert into public.chat_reads as r (vault_id, channel, user_id, delivered_upto, seen_upto, updated_at)
+    values (p_vault, p_channel, p_user, d, s, now())
+  on conflict (vault_id, channel, user_id) do update set
+    delivered_upto = greatest(r.delivered_upto, excluded.delivered_upto),
+    seen_upto = greatest(r.seen_upto, excluded.seen_upto),
+    updated_at = now()
+  where excluded.delivered_upto > coalesce(r.delivered_upto, '-infinity') or excluded.seen_upto > coalesce(r.seen_upto, '-infinity');
+end $$;
+revoke all on function private.bump_read(uuid, text, uuid, timestamptz, timestamptz) from public, anon, authenticated;
+
+create or replace function public.mark_chat(p_vault uuid, p_channel text, p_delivered timestamptz default null, p_seen timestamptz default null)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if not private.is_member(p_vault) then raise exception 'forbidden'; end if;
+  if p_channel is null or char_length(p_channel) > 64 then raise exception 'bad channel'; end if;
+  perform private.bump_read(p_vault, p_channel, auth.uid(), p_delivered, p_seen);
+end $$;
+revoke all on function public.mark_chat(uuid, text, timestamptz, timestamptz) from public, anon;
+grant execute on function public.mark_chat(uuid, text, timestamptz, timestamptz) to authenticated;
+
+create or replace function public.push_targets(p_key text, p_vault uuid, p_exclude uuid)
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin
+  if not private.server_ok(p_key) then raise exception 'forbidden'; end if;
+  return jsonb_build_object(
+    'vapid_public', (select value from public.app_secrets where key = 'vapid_public'),
+    'vapid_private', (select value from public.app_secrets where key = 'vapid_private'),
+    'subs', coalesce((select jsonb_agg(jsonb_build_object('endpoint', s.endpoint, 'p256dh', s.p256dh, 'auth', s.auth, 'user_id', s.user_id))
+      from public.push_subscriptions s where s.vault_id = p_vault and s.user_id <> p_exclude), '[]'::jsonb));
+end $$;
+
+create or replace function public.push_delivered(p_key text, p_message uuid, p_users uuid[])
+returns void language plpgsql security definer set search_path = public as $$
+declare m record; u uuid;
+begin
+  if not private.server_ok(p_key) then raise exception 'forbidden'; end if;
+  select vault_id, channel, sender, created_at into m from public.messages where id = p_message;
+  if m is null then return; end if;
+  foreach u in array coalesce(p_users, '{}') loop
+    if u <> m.sender and exists (select 1 from public.members x where x.vault_id = m.vault_id and x.user_id = u) then
+      perform private.bump_read(m.vault_id, m.channel, u, m.created_at, null);
+    end if;
+  end loop;
+end $$;
+revoke all on function public.push_delivered(text, uuid, uuid[]) from public;
+grant execute on function public.push_delivered(text, uuid, uuid[]) to anon, authenticated;
+
 drop function if exists public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb);
-create or replace function public.rekey_vault(p_vault uuid, p_old_salt text, p_kdf jsonb, p_verifier jsonb, p_entries jsonb, p_updates jsonb, p_messages jsonb, p_stickers jsonb default '[]'::jsonb)
+drop function if exists public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb);
+create or replace function public.rekey_vault(p_vault uuid, p_old_salt text, p_kdf jsonb, p_verifier jsonb, p_entries jsonb, p_updates jsonb, p_messages jsonb, p_stickers jsonb default '[]'::jsonb, p_reactions jsonb default '[]'::jsonb, p_avatars jsonb default '[]'::jsonb)
 returns void language plpgsql security definer set search_path = public as $$
 declare v_salt text; v_new text := p_kdf->>'salt'; n int; want int;
 begin
@@ -561,7 +699,7 @@ begin
     raise exception 'Bad key settings';
   end if;
   if jsonb_typeof(p_verifier->'iv') is distinct from 'string' or jsonb_typeof(p_verifier->'ct') is distinct from 'string' then raise exception 'Bad verifier'; end if;
-  if jsonb_typeof(p_entries) <> 'array' or jsonb_typeof(p_updates) <> 'array' or jsonb_typeof(p_messages) <> 'array' or jsonb_typeof(p_stickers) <> 'array' then raise exception 'Bad payload'; end if;
+  if jsonb_typeof(p_entries) <> 'array' or jsonb_typeof(p_updates) <> 'array' or jsonb_typeof(p_messages) <> 'array' or jsonb_typeof(p_stickers) <> 'array' or jsonb_typeof(p_reactions) <> 'array' or jsonb_typeof(p_avatars) <> 'array' then raise exception 'Bad payload'; end if;
 
   select kdf->>'salt' into v_salt from public.vaults where id = p_vault for update;
   if v_salt is null or v_salt is distinct from p_old_salt then raise exception 'changed_elsewhere'; end if;
@@ -577,6 +715,12 @@ begin
   if n > 0 then raise exception 'changed_elsewhere'; end if;
   select count(*) into n from public.stickers s where s.vault_id = p_vault
     and not exists (select 1 from jsonb_array_elements(p_stickers) x where (x->>'id')::uuid = s.id and x->>'prev' = s.ct);
+  if n > 0 then raise exception 'changed_elsewhere'; end if;
+  select count(*) into n from public.reactions r where r.vault_id = p_vault
+    and not exists (select 1 from jsonb_array_elements(p_reactions) x where (x->>'id')::uuid = r.id and x->>'prev' = r.ct);
+  if n > 0 then raise exception 'changed_elsewhere'; end if;
+  select count(*) into n from public.avatars a where a.vault_id = p_vault
+    and not exists (select 1 from jsonb_array_elements(p_avatars) x where (x->>'id')::uuid = a.id and x->>'prev' = a.ct);
   if n > 0 then raise exception 'changed_elsewhere'; end if;
 
   perform set_config('vault.rekey', '1', true);
@@ -613,9 +757,21 @@ begin
   get diagnostics n = row_count;
   if n <> jsonb_array_length(p_stickers) then raise exception 'changed_elsewhere'; end if;
 
+  update public.reactions r set iv = x->>'iv', ct = x->>'ct', kid = v_new
+    from jsonb_array_elements(p_reactions) x
+    where r.id = (x->>'id')::uuid and r.vault_id = p_vault and r.ct = x->>'prev';
+  get diagnostics n = row_count;
+  if n <> jsonb_array_length(p_reactions) then raise exception 'changed_elsewhere'; end if;
+
+  update public.avatars a set iv = x->>'iv', ct = x->>'ct', kid = v_new
+    from jsonb_array_elements(p_avatars) x
+    where a.id = (x->>'id')::uuid and a.vault_id = p_vault and a.ct = x->>'prev';
+  get diagnostics n = row_count;
+  if n <> jsonb_array_length(p_avatars) then raise exception 'changed_elsewhere'; end if;
+
   update public.vaults set kdf = p_kdf, verifier = p_verifier where id = p_vault;
   perform set_config('vault.rekey', '', true);
 end $$;
 
-revoke execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb) from public, anon, authenticated;
-grant execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb) to authenticated;
+revoke execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb) from public, anon, authenticated;
+grant execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb, jsonb) to authenticated;

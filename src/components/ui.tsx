@@ -1,6 +1,8 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import type { Member } from '../lib/types';
+import { getKey, useVault } from '../lib/store';
+import { attachmentBlob } from '../lib/files';
 
 const routeListeners = new Set<() => void>();
 window.addEventListener('popstate', () => routeListeners.forEach((l) => l()));
@@ -64,12 +66,43 @@ export function initials(name: string) {
   const parts = name.trim().split(/\s+/);
   return ((parts[0]?.[0] || '?') + (parts[1]?.[0] || '')).toUpperCase();
 }
-export function Avatar({ member, userId, size }: { member?: Member | null; userId?: string; size?: 'lg' }) {
+const avatarUrls = new Map<string, Promise<string | null>>();
+
+export function useAvatarUrl(userId: string | undefined): string | null {
+  const pic = useVault((s) => (userId ? s.avatars[userId] : undefined));
+  const [url, setUrl] = useState<string | null>(null);
+  const path = pic?.path;
+  useEffect(() => {
+    setUrl(null);
+    if (!pic) return;
+    const k = getKey();
+    if (!k) return;
+    let live = true;
+    let p = avatarUrls.get(pic.path);
+    if (!p) {
+      p = attachmentBlob(k, { path: pic.path, iv: pic.iv, type: pic.type, name: '', size: 0, kind: 'image' })
+        .then((b) => URL.createObjectURL(b))
+        .catch(() => {
+          avatarUrls.delete(pic.path);
+          return null;
+        });
+      avatarUrls.set(pic.path, p);
+    }
+    p.then((u) => live && setUrl(u));
+    return () => {
+      live = false;
+    };
+  }, [path]); // eslint-disable-line react-hooks/exhaustive-deps
+  return url;
+}
+
+export function Avatar({ member, userId, size }: { member?: Member | null; userId?: string; size?: 'lg' | 'xl' }) {
   const id = member?.userId || userId || 'x';
   const name = member?.displayName || member?.username || '?';
+  const url = useAvatarUrl(member?.userId || userId);
   return (
-    <span className={`avatar ${size || ''}`} style={{ background: colorFor(id) }} aria-hidden>
-      {initials(name)}
+    <span className={`avatar ${size || ''} ${url ? 'pic' : ''}`} style={{ background: url ? 'var(--card-2)' : colorFor(id) }} aria-hidden>
+      {url ? <img src={url} alt="" draggable={false} /> : initials(name)}
     </span>
   );
 }

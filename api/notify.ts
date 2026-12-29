@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import * as webpush from 'web-push';
 import { db, serverKey } from './_db.js';
 
-type Target = { vapid_public: string | null; vapid_private: string | null; subs: { endpoint: string; p256dh: string; auth: string }[] };
+type Target = { vapid_public: string | null; vapid_private: string | null; subs: { endpoint: string; p256dh: string; auth: string; user_id?: string }[] };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).end();
@@ -42,16 +42,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       : { title: name, body: r.kind === 'project' ? 'Added a new project' : 'Added a new idea', url: `/item/${id}`, tag: `entry-${id}` };
 
   let sent = 0;
+  const reached = new Set<string>();
   await Promise.all(
     target.subs.map(async (s) => {
       try {
         await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify(payload), { TTL: 60 * 60 * 24, urgency: 'normal' });
         sent++;
+        if (s.user_id) reached.add(s.user_id);
       } catch (e) {
         const code = (e as { statusCode?: number }).statusCode;
         if (code === 404 || code === 410) await server.rpc('push_drop', { p_key: serverKey(), p_endpoint: s.endpoint });
       }
     }),
   );
+  if (kind === 'message' && reached.size) await server.rpc('push_delivered', { p_key: serverKey(), p_message: id, p_users: [...reached] });
   return res.status(200).json({ sent });
 }
