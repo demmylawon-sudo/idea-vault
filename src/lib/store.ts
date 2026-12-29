@@ -1,9 +1,10 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase, configured } from './supabase';
-import { checkVerifier, deriveKey, makeVerifier, newKdf, open, seal, newConnectorKey, sha256Hex, type Kdf, type Sealed } from './crypto';
+import { b64, checkVerifier, deriveKey, makeVerifier, newKdf, open, openBytes, passphraseBits, passphraseVariants, seal, sealBytes, newConnectorKey, sha256Hex, tidyPassphrase, unb64, type Kdf, type Sealed } from './crypto';
+import { BUCKET } from './images';
 import { forgetKeys, loadKey, saveKey } from './keystore';
-import { blankEntry, type Entry, type EntryData, type Invite, type Kind, type Member, type Message, type Role, type UpdateNote, type Vault } from './types';
+import { blankEntry, type Entry, type ImageRef, type EntryData, type Invite, type Kind, type Member, type Message, type Role, type UpdateNote, type Vault } from './types';
 
 export type Phase = 'boot' | 'unconfigured' | 'signedOut' | 'setup' | 'notInvited' | 'locked' | 'loading' | 'ready';
 
@@ -29,6 +30,7 @@ type State = {
   tokens: ConnectorToken[];
   online: boolean;
   error: string | null;
+  notice: string | null;
 };
 
 let state: State = {
@@ -46,6 +48,7 @@ let state: State = {
   tokens: [],
   online: true,
   error: null,
+  notice: null,
 };
 
 let key: CryptoKey | null = null;
@@ -69,6 +72,37 @@ export function useVault<T>(pick: (s: State) => T): T {
 }
 export const getState = () => state;
 export const getKey = () => key;
+const kid = () => state.vault!.kdf.salt;
+const STALE = 'passphrase_changed';
+let rekeying = false;
+
+async function relock(v?: { kdf: Kdf; verifier: Sealed }) {
+  const cur = state.vault;
+  if (!cur || rekeying) return;
+  let next = v;
+  if (!next) {
+    const { data } = await supabase.from('vaults').select('kdf, verifier').eq('id', cur.id).single();
+    if (!data) return;
+    next = { kdf: data.kdf as Kdf, verifier: data.verifier as Sealed };
+  }
+  if (next.kdf.salt === cur.kdf.salt) return;
+  key = null;
+  await forgetKeys();
+  teardown();
+  set({ phase: 'locked', vault: { ...cur, kdf: next.kdf, verifier: next.verifier }, entries: {}, updates: {}, messages: {}, notice: 'The vault passphrase was changed. Enter the new one to unlock.' });
+}
+
+async function guard<T extends { error: { message: string } | null }>(res: T): Promise<T> {
+  if (res.error && res.error.message.includes(STALE)) {
+    await relock();
+    throw new Error('The vault passphrase was just changed. Enter the new one to carry on.');
+  }
+  return res;
+}
+
+async function checkFresh() {
+  if (state.vault && state.phase === 'ready') await relock();
+}
 
 type EntryRow = { id: string; vault_id: string; kind: Kind; open: boolean; plain: Partial<EntryData> | null; iv: string | null; ct: string | null; created_by: string; updated_by: string | null; created_at: string; updated_at: string };
 type UpdateRow = { id: string; vault_id: string; entry_id: string; plain: { text: string; progress?: number; via?: string } | null; iv: string | null; ct: string | null; created_by: string; created_at: string };
@@ -80,6 +114,7 @@ async function entryFromRow(r: EntryRow): Promise<Entry> {
     const raw = r.open ? r.plain || {} : await open<Partial<EntryData>>(key!, { iv: r.iv!, ct: r.ct! }, `entries:${r.id}`);
     return { ...base, data: normalize(raw) };
   } catch {
+    checkFresh().catch(() => {});
     return { ...base, data: blankEntry({ title: 'Locked item' }), broken: true };
   }
 }
@@ -136,7 +171,7 @@ export async function boot() {
   window.addEventListener('online', () => set({ online: true }));
   window.addEventListener('offline', () => set({ online: false }));
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.phase === 'ready') refreshAll().catch(() => {});
+    if (document.visibilityState === 'visible' && state.phase === 'ready') checkFresh().then(() => (state.phase === 'ready' ? refreshAll() : undefined)).catch(() => {});
   });
 }
 
@@ -207,7 +242,7 @@ export async function signOut() {
 
 export async function createVault(opts: { name: string; passphrase: string; displayName: string; seeds: { title: string; kind: Kind; summary?: string; stage?: EntryData['stage'] }[]; remember: boolean }) {
   const kdf = newKdf();
-  const k = await deriveKey(opts.passphrase, kdf);
+  const k = await deriveKey(tidyPassphrase(opts.passphrase), kdf);
   const verifier = await makeVerifier(k);
   const { data: vaultId, error } = await supabase.rpc('create_vault', { p_name: opts.name, p_kdf: kdf, p_verifier: verifier, p_display_name: opts.displayName });
   if (error) throw error;
@@ -227,12 +262,21 @@ async function findVaultAfterCreate(id: string, kdf: Kdf, verifier: Sealed, name
 
 export async function unlock(passphrase: string, remember: boolean): Promise<boolean> {
   const v = state.vault!;
-  const k = await deriveKey(passphrase, v.kdf);
-  if (!(await checkVerifier(k, v.verifier))) return false;
+  const k = await findKey(passphrase, v.kdf, v.verifier);
+  if (!k) return false;
   key = k;
   if (remember) await saveKey(v.id, k);
+  set({ notice: null });
   await loadAll();
   return true;
+}
+
+async function findKey(passphrase: string, kdf: Kdf, verifier: Sealed): Promise<CryptoKey | null> {
+  for (const p of passphraseVariants(passphrase)) {
+    const k = await deriveKey(p, kdf);
+    if (await checkVerifier(k, verifier)) return k;
+  }
+  return null;
 }
 
 export async function lock() {
@@ -327,6 +371,10 @@ function subscribe() {
       });
     })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'members', filter: `vault_id=eq.${vid}` }, () => refreshAll().catch(() => {}))
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'vaults', filter: `id=eq.${vid}` }, (p) => {
+      const n = p.new as { kdf?: Kdf; verifier?: Sealed };
+      if (n.kdf && n.verifier) relock({ kdf: n.kdf, verifier: n.verifier }).catch(() => {});
+    })
     .subscribe();
 }
 
@@ -343,9 +391,9 @@ function dropEntry(id: string) {
 }
 
 async function body(id: string, data: EntryData, openToClaude: boolean) {
-  if (openToClaude) return { open: true, plain: data, iv: null, ct: null };
+  if (openToClaude) return { open: true, plain: data, iv: null, ct: null, kid: null };
   const s = await seal(key!, data, `entries:${id}`);
-  return { open: false, plain: null, iv: s.iv, ct: s.ct };
+  return { open: false, plain: null, iv: s.iv, ct: s.ct, kid: kid() };
 }
 
 export async function createEntry(kind: Kind, data: EntryData, openToClaude = false, opts: { silent?: boolean } = {}): Promise<string> {
@@ -353,7 +401,7 @@ export async function createEntry(kind: Kind, data: EntryData, openToClaude = fa
   const now = new Date().toISOString();
   const row: Record<string, unknown> = { id, vault_id: state.vault!.id, kind, ...(await body(id, data, openToClaude)) };
   putEntry({ id, kind, open: openToClaude, data, createdBy: state.userId!, updatedBy: state.userId!, createdAt: now, updatedAt: now });
-  const { error } = await supabase.from('entries').insert(row);
+  const { error } = await guard(await supabase.from('entries').insert(row));
   if (error) {
     dropEntry(id);
     throw error;
@@ -368,7 +416,7 @@ export async function saveEntry(id: string, patch: Partial<EntryData>, kind?: Ki
   const data = { ...cur.data, ...patch };
   const nextKind = kind || cur.kind;
   putEntry({ ...cur, data, kind: nextKind, updatedAt: new Date().toISOString(), updatedBy: state.userId });
-  const { error } = await supabase.from('entries').update({ kind: nextKind, ...(await body(id, data, cur.open)) }).eq('id', id);
+  const { error } = await guard(await supabase.from('entries').update({ kind: nextKind, ...(await body(id, data, cur.open)) }).eq('id', id));
   if (error) {
     putEntry(cur);
     throw error;
@@ -388,14 +436,14 @@ export async function deleteEntry(id: string) {
 export async function setOpen(id: string, openToClaude: boolean) {
   const cur = state.entries[id];
   if (!cur || cur.open === openToClaude) return;
-  const { error } = await supabase.from('entries').update(await body(id, cur.data, openToClaude)).eq('id', id);
+  const { error } = await guard(await supabase.from('entries').update(await body(id, cur.data, openToClaude)).eq('id', id));
   if (error) throw error;
   putEntry({ ...cur, open: openToClaude });
   const notes = Object.values(state.updates).filter((u) => u.entryId === id);
   for (const n of notes) {
     const payload = { text: n.text, progress: n.progress, ...(n.viaConnector ? { via: n.viaConnector } : {}) };
-    const patch = openToClaude ? { plain: payload, iv: null, ct: null } : { plain: null, ...(await seal(key!, payload, `updates:${n.id}`)) };
-    await supabase.from('updates').update(patch).eq('id', n.id);
+    const patch = openToClaude ? { plain: payload, iv: null, ct: null, kid: null } : { plain: null, kid: kid(), ...(await seal(key!, payload, `updates:${n.id}`)) };
+    await guard(await supabase.from('updates').update(patch).eq('id', n.id));
   }
 }
 
@@ -405,10 +453,10 @@ export async function addUpdate(entryId: string, text: string, progress?: number
   const payload = { text, ...(progress !== undefined ? { progress } : {}) };
   const row: Record<string, unknown> = entry?.open
     ? { id, vault_id: state.vault!.id, entry_id: entryId, plain: payload }
-    : { id, vault_id: state.vault!.id, entry_id: entryId, ...(await seal(key!, payload, `updates:${id}`)) };
+    : { id, vault_id: state.vault!.id, entry_id: entryId, kid: kid(), ...(await seal(key!, payload, `updates:${id}`)) };
   const note: UpdateNote = { id, entryId, text, progress, createdBy: state.userId!, createdAt: new Date().toISOString() };
   set((s) => ({ updates: { ...s.updates, [id]: note } }));
-  const { error } = await supabase.from('updates').insert(row);
+  const { error } = await guard(await supabase.from('updates').insert(row));
   if (error) throw error;
   if (progress !== undefined && entry) await saveEntry(entryId, { progress });
 }
@@ -427,7 +475,7 @@ export async function sendMessage(channelId: string, text: string, replyTo?: str
   const sealed = await seal(key!, { text, ...(replyTo ? { replyTo } : {}) }, `messages:${id}`);
   const msg: Message = { id, channel: channelId, text, replyTo, sender: state.userId!, createdAt: new Date().toISOString() };
   set((s) => ({ messages: { ...s.messages, [id]: msg } }));
-  const { error } = await supabase.from('messages').insert({ id, vault_id: state.vault!.id, channel: channelId, ...sealed });
+  const { error } = await guard(await supabase.from('messages').insert({ id, vault_id: state.vault!.id, channel: channelId, kid: kid(), ...sealed }));
   if (error) {
     set((s) => {
       const messages = { ...s.messages };
@@ -545,4 +593,132 @@ export function useCatalog() {
       .forEach((e, i) => m.set(e.id, String(i + 1).padStart(3, '0')));
     return m;
   }, [entries]);
+}
+
+export async function changePassphrase(current: string, next: string, remember: boolean, progress: (label: string) => void = () => {}) {
+  const v = state.vault!;
+  if (state.me?.role !== 'owner') throw new Error('Only an owner can change the vault passphrase.');
+  const fresh = tidyPassphrase(next);
+  if (passphraseBits(fresh) < 60) throw new Error('Pick a longer new passphrase. Six random words works well.');
+  progress('Checking the current passphrase');
+  const { data: live, error: liveErr } = await supabase.from('vaults').select('kdf, verifier').eq('id', v.id).single();
+  if (liveErr || !live) throw liveErr || new Error('Vault missing');
+  const oldKdf = live.kdf as Kdf;
+  const oldVerifier = live.verifier as Sealed;
+  const oldKey = await findKey(current, oldKdf, oldVerifier);
+  if (!oldKey) throw new Error("The current passphrase isn't right.");
+  const kdf = newKdf();
+  const newKey = await deriveKey(fresh, kdf);
+  const verifier = await makeVerifier(newKey);
+
+  rekeying = true;
+  try {
+    await rekey(v, oldKdf, oldKey, kdf, newKey, verifier, remember, progress);
+  } finally {
+    rekeying = false;
+  }
+}
+
+async function rekey(v: Vault, oldKdf: Kdf, oldKey: CryptoKey, kdf: Kdf, newKey: CryptoKey, verifier: Sealed, remember: boolean, progress: (label: string) => void) {
+  progress('Reading everything in the vault');
+  const [e, u, m] = await Promise.all([
+    supabase.from('entries').select('id, open, plain, iv, ct').eq('vault_id', v.id),
+    supabase.from('updates').select('id, iv, ct').eq('vault_id', v.id).is('plain', null),
+    supabase.from('messages').select('id, iv, ct').eq('vault_id', v.id),
+  ]);
+  const readErr = e.error || u.error || m.error;
+  if (readErr) throw readErr;
+  const entryRows = (e.data || []) as { id: string; open: boolean; plain: Partial<EntryData> | null; iv: string | null; ct: string | null }[];
+  const updateRows = (u.data || []) as { id: string; iv: string; ct: string }[];
+  const messageRows = (m.data || []) as { id: string; iv: string; ct: string }[];
+
+  progress('Locking it all with the new passphrase');
+  const fail = (what: string) => new Error(`${what} could not be unlocked with the current passphrase, so nothing was changed.`);
+  const uploaded: string[] = [];
+  const replaced: string[] = [];
+  try {
+    const entries: Record<string, unknown>[] = [];
+    for (const r of entryRows) {
+      let data: Partial<EntryData>;
+      try {
+        data = r.open ? r.plain || {} : await open<Partial<EntryData>>(oldKey, { iv: r.iv!, ct: r.ct! }, `entries:${r.id}`);
+      } catch {
+        throw fail('An idea or project');
+      }
+      const images = Array.isArray(data.images) ? (data.images as ImageRef[]) : [];
+      let changed = false;
+      const nextImages: ImageRef[] = [];
+      for (const img of images) {
+        if (!img?.iv) {
+          nextImages.push(img);
+          continue;
+        }
+        const got = await supabase.storage.from(BUCKET).download(img.path);
+        if (got.error || !got.data) throw new Error('A photo could not be read, so nothing was changed.');
+        let plain: ArrayBuffer;
+        try {
+          plain = await openBytes(oldKey, unb64(img.iv), await got.data.arrayBuffer(), `files:${img.path}`);
+        } catch {
+          throw fail('A photo');
+        }
+        const path = `${v.id}/${crypto.randomUUID()}`;
+        const sealed = await sealBytes(newKey, new Uint8Array(plain), `files:${path}`);
+        const put = await supabase.storage.from(BUCKET).upload(path, new Blob([sealed.ct], { type: 'application/octet-stream' }), { contentType: 'application/octet-stream', upsert: false });
+        if (put.error) throw put.error;
+        uploaded.push(path);
+        replaced.push(img.path);
+        nextImages.push({ ...img, path, iv: b64(sealed.iv) });
+        changed = true;
+      }
+      const nextData = changed ? { ...data, images: nextImages } : data;
+      if (r.open) {
+        if (changed) entries.push({ id: r.id, open: true, plain: nextData, prev: r.plain });
+      } else {
+        const s = await seal(newKey, nextData, `entries:${r.id}`);
+        entries.push({ id: r.id, open: false, iv: s.iv, ct: s.ct, prev: r.ct });
+      }
+    }
+    const updates: Record<string, unknown>[] = [];
+    for (const r of updateRows) {
+      let body: unknown;
+      try {
+        body = await open(oldKey, r, `updates:${r.id}`);
+      } catch {
+        throw fail('A progress note');
+      }
+      updates.push({ id: r.id, prev: r.ct, ...(await seal(newKey, body, `updates:${r.id}`)) });
+    }
+    const messages: Record<string, unknown>[] = [];
+    for (const r of messageRows) {
+      let body: unknown;
+      try {
+        body = await open(oldKey, r, `messages:${r.id}`);
+      } catch {
+        throw fail('A message');
+      }
+      messages.push({ id: r.id, prev: r.ct, ...(await seal(newKey, body, `messages:${r.id}`)) });
+    }
+
+    progress('Saving');
+    const { error } = await supabase.rpc('rekey_vault', {
+      p_vault: v.id,
+      p_old_salt: oldKdf.salt,
+      p_kdf: kdf,
+      p_verifier: verifier,
+      p_entries: entries,
+      p_updates: updates,
+      p_messages: messages,
+    });
+    if (error) throw new Error(/changed_elsewhere/.test(error.message) ? 'Something was added or changed while this ran. Nothing was changed, so try again.' : error.message);
+  } catch (x) {
+    if (uploaded.length) await supabase.storage.from(BUCKET).remove(uploaded).catch(() => {});
+    throw x;
+  }
+
+  if (replaced.length) await supabase.storage.from(BUCKET).remove(replaced).catch(() => {});
+  key = newKey;
+  await forgetKeys();
+  if (remember) await saveKey(v.id, newKey);
+  set({ vault: { ...v, kdf, verifier }, notice: null });
+  await refreshAll();
 }

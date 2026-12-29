@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, Check, KeyRound, LockKeyhole, RefreshCw, ShieldCheck, Sparkles, UserPlus } from 'lucide-react';
 import { cleanUsername, createVault, joinWithInvite, registerOwner, signIn, signOut, unlock, usernameOk, useVault, vaultExists } from '../lib/store';
-import { passphraseBits, suggestPassphrase } from '../lib/crypto';
+import { passphraseBits, suggestPassphrase, tidyPassphrase } from '../lib/crypto';
 import type { Kind, Stage } from '../lib/types';
-import { errText, Toggle } from '../components/ui';
+import { errText, PassphraseField, Toggle } from '../components/ui';
 
 const Mark = () => (
   <div className="hero-mark">
@@ -194,7 +194,7 @@ export function Setup() {
           </div>
           <label className="field">
             <span>Passphrase</span>
-            <input className="input" value={pass} onChange={(e) => setPass(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="Six random words works well" />
+            <PassphraseField value={pass} onChange={setPass} reveal placeholder="Six random words works well" />
           </label>
           <div className="meter">
             <i style={{ width: `${Math.min(100, (bits / 80) * 100)}%`, background: strong ? 'var(--leaf)' : bits > 40 ? 'var(--accent)' : 'var(--clay)' }} />
@@ -207,7 +207,7 @@ export function Setup() {
           </div>
           <label className="field">
             <span>Type it again</span>
-            <input className="input" value={pass2} onChange={(e) => setPass2(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+            <PassphraseField value={pass2} onChange={setPass2} reveal />
           </label>
           <div className="setting">
             <div className="grow">
@@ -218,11 +218,11 @@ export function Setup() {
           </div>
           <div className="row">
             <button className="btn secondary" onClick={() => setStep(0)}>Back</button>
-            <button className="btn primary grow" disabled={!strong || pass !== pass2} onClick={() => setStep(2)}>
+            <button className="btn primary grow" disabled={!strong || tidyPassphrase(pass) !== tidyPassphrase(pass2)} onClick={() => setStep(2)}>
               Continue <ArrowRight size={18} />
             </button>
           </div>
-          {pass2 && pass !== pass2 && <p className="err">The two passphrases are different.</p>}
+          {pass2 && tidyPassphrase(pass) !== tidyPassphrase(pass2) && <p className="err">The two passphrases are different.</p>}
         </div>
       )}
 
@@ -266,6 +266,7 @@ export function Setup() {
 export function Unlock() {
   const vault = useVault((s) => s.vault);
   const me = useVault((s) => s.me);
+  const notice = useVault((s) => s.notice);
   const [pass, setPass] = useState('');
   const [remember, setRemember] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -278,7 +279,7 @@ export function Unlock() {
     setErr('');
     try {
       const ok = await unlock(pass, remember);
-      if (!ok) setErr("That passphrase doesn't open this vault.");
+      if (!ok) setErr("That passphrase doesn't open this vault. Tap the eye to check what you typed.");
     } catch (x) {
       setErr(errText(x));
     } finally {
@@ -292,18 +293,18 @@ export function Unlock() {
       <div className="eyebrow">{vault?.name}</div>
       <h1 style={{ marginBottom: 10 }}>{needsName ? <>You're <em>in.</em></> : <>Welcome <em>back.</em></>}</h1>
       <p className="sub" style={{ marginTop: 0, marginBottom: 24 }}>
-        {needsName ? 'Enter the vault passphrase you were given in person to unlock everything.' : 'Enter the vault passphrase to unlock.'}
+        {notice || (needsName ? 'Enter the vault passphrase you were given in person to unlock everything.' : 'Enter the vault passphrase to unlock.')}
       </p>
       <form className="stack" onSubmit={go}>
         <label className="field">
           <span>Vault passphrase</span>
-          <input className="input" type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} autoFocus autoComplete="current-password" />
+          <PassphraseField value={pass} onChange={setPass} autoFocus />
         </label>
         <div className="setting" style={{ paddingTop: 4 }}>
           <div className="grow small">Keep unlocked on this phone</div>
           <Toggle checked={remember} onChange={setRemember} label="Keep unlocked on this phone" />
         </div>
-        <button className="btn primary block" disabled={busy || !pass}>
+        <button className="btn primary block" disabled={busy || !pass.trim()}>
           {busy ? 'Unlocking' : 'Unlock'} <KeyRound size={18} />
         </button>
         {err && <p className="err">{err}</p>}

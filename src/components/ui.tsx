@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import type { Member } from '../lib/types';
 
 const routeListeners = new Set<() => void>();
@@ -222,4 +223,33 @@ export async function copyText(text: string) {
     ta.remove();
     return ok;
   }
+}
+
+export function PassphraseField({ value, onChange, placeholder, autoFocus, reveal = false }: { value: string; onChange: (v: string) => void; placeholder?: string; autoFocus?: boolean; reveal?: boolean }) {
+  const [show, setShow] = useState(reveal);
+  return (
+    <div className="phrase">
+      <input
+        className={`input${show ? '' : ' masked'}`}
+        type="text"
+        name="vault-words"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        autoComplete="off"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        enterKeyHint="go"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-bwignore="true"
+        data-form-type="other"
+        placeholder={placeholder}
+        autoFocus={autoFocus}
+      />
+      <button type="button" className="phrase-eye" onClick={() => setShow(!show)} aria-label={show ? 'Hide passphrase' : 'Show passphrase'}>
+        {show ? <EyeOff size={18} /> : <Eye size={18} />}
+      </button>
+    </div>
+  );
 }

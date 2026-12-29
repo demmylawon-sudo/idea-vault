@@ -82,6 +82,23 @@ export async function sha256Hex(s: string): Promise<string> {
 
 import { WORDS } from './words';
 
+export function tidyPassphrase(p: string): string {
+  return p
+    .normalize('NFKC')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u00B4\u0060]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2010-\u2015\u2212\u2043\uFE58\uFE63\uFF0D]/g, '-')
+    .replace(/[\u2026]/g, '...')
+    .replace(/[\s\u00A0\u200B-\u200D\u2060\uFEFF]+/g, ' ')
+    .trim();
+}
+
+export function passphraseVariants(p: string): string[] {
+  const t = tidyPassphrase(p);
+  const out = [p, t, t.charAt(0).toLowerCase() + t.slice(1), t.toLowerCase()];
+  return out.filter((x, i) => x && out.indexOf(x) === i);
+}
+
 export function suggestPassphrase(n = 6): string {
   const out: string[] = [];
   const r = new Uint32Array(n);

@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Bell, Bot, Copy, Crown, KeyRound, Lock, LogOut, Plus, Share, ShieldCheck, Smartphone, Trash2, UserPlus, X } from 'lucide-react';
-import { cancelInvite, changePassword, createConnectorKey, invite, lock, removeMember, renameVault, resetMemberPassword, revokeConnectorKey, setDisplayName, setRole, signOut, useVault } from '../lib/store';
+import { Bell, Bot, Copy, Crown, KeyRound, Lock, LockKeyhole, LogOut, Plus, Share, ShieldCheck, Smartphone, Sparkles, Trash2, UserPlus, X } from 'lucide-react';
+import { cancelInvite, changePassphrase, changePassword, createConnectorKey, invite, lock, removeMember, renameVault, resetMemberPassword, revokeConnectorKey, setDisplayName, setRole, signOut, useVault } from '../lib/store';
 import type { Member } from '../lib/types';
 import { disablePush, enablePush, isIOS, isStandalone, pushState } from '../lib/push';
-import { Avatar, copyText, errText, Sheet, timeAgo, toast, Toggle } from '../components/ui';
+import { Avatar, copyText, errText, PassphraseField, Sheet, timeAgo, toast, Toggle } from '../components/ui';
+import { passphraseBits, suggestPassphrase, tidyPassphrase } from '../lib/crypto';
 
 export function TeamScreen() {
   const me = useVault((s) => s.me);
@@ -24,6 +25,7 @@ export function TeamScreen() {
   const [pushBusy, setPushBusy] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
   const [installOpen, setInstallOpen] = useState(false);
+  const [phraseOpen, setPhraseOpen] = useState(false);
 
   useEffect(() => {
     pushState().then(setPush).catch(() => setPush('unsupported'));
@@ -275,6 +277,13 @@ export function TeamScreen() {
                 </button>
               </div>
             </label>
+            <button className="setting" style={{ width: '100%', background: 'none', border: 0, color: 'inherit', textAlign: 'left', marginTop: 6 }} onClick={() => setPhraseOpen(true)}>
+              <LockKeyhole size={20} style={{ flex: 'none', color: 'var(--accent)' }} />
+              <div className="grow">
+                <div style={{ fontWeight: 600 }}>Change vault passphrase</div>
+                <div className="small muted">Locks everything again with a new one. Everyone else is asked for it next time they open the app.</div>
+              </div>
+            </button>
           </div>
         </div>
       )}
@@ -319,6 +328,7 @@ export function TeamScreen() {
 
       <ConnectorSheet open={keyOpen} onClose={() => setKeyOpen(false)} />
       <InstallSheet open={installOpen} onClose={() => setInstallOpen(false)} />
+      <PassphraseSheet open={phraseOpen} onClose={() => setPhraseOpen(false)} />
     </div>
   );
 }
@@ -462,6 +472,87 @@ function PasswordSheet({ open, who, onClose }: { open: boolean; who: Member | nu
           {busy ? 'Saving' : 'Save password'}
         </button>
       </div>
+    </Sheet>
+  );
+}
+
+function PassphraseSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [cur, setCur] = useState('');
+  const [next, setNext] = useState('');
+  const [next2, setNext2] = useState('');
+  const [remember, setRemember] = useState(true);
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!open) {
+      setCur('');
+      setNext('');
+      setNext2('');
+      setErr('');
+      setBusy('');
+      setDone(false);
+    }
+  }, [open]);
+  const bits = passphraseBits(tidyPassphrase(next));
+  const strong = bits >= 60;
+  const same = tidyPassphrase(next) === tidyPassphrase(next2);
+  async function save() {
+    setErr('');
+    setBusy('Starting');
+    try {
+      await changePassphrase(cur, next, remember, setBusy);
+      setDone(true);
+    } catch (x) {
+      setErr(errText(x));
+    } finally {
+      setBusy('');
+    }
+  }
+  return (
+    <Sheet open={open} onClose={() => !busy && onClose()}>
+      {done ? (
+        <div className="stack">
+          <h2>Passphrase changed</h2>
+          <p className="sub small" style={{ margin: 0 }}>Everything is locked with the new passphrase. Tell the others in person or on a call. Their phones will ask for it the next time they open the app.</p>
+          <button className="btn primary block" onClick={onClose}>Done</button>
+        </div>
+      ) : (
+        <div className="stack">
+          <h2>Change vault passphrase</h2>
+          <p className="sub small" style={{ margin: 0 }}>Keep the app open until it finishes. If anything goes wrong, nothing changes and the current passphrase keeps working.</p>
+          <label className="field">
+            <span>Current passphrase</span>
+            <PassphraseField value={cur} onChange={setCur} />
+          </label>
+          <label className="field">
+            <span>New passphrase</span>
+            <PassphraseField value={next} onChange={setNext} reveal placeholder="Six random words works well" />
+          </label>
+          <div className="meter">
+            <i style={{ width: `${Math.min(100, (bits / 80) * 100)}%`, background: strong ? 'var(--leaf)' : bits > 40 ? 'var(--accent)' : 'var(--clay)' }} />
+          </div>
+          <div className="row between">
+            <span className="small muted">{!next ? 'Aim for something long' : strong ? 'Strong' : bits > 40 ? 'Getting there, add a few more words' : 'Too short'}</span>
+            <button type="button" className="btn ghost sm" onClick={() => { setNext(suggestPassphrase(6)); setNext2(''); }}>
+              <Sparkles size={15} /> Suggest one
+            </button>
+          </div>
+          <label className="field">
+            <span>New passphrase again</span>
+            <PassphraseField value={next2} onChange={setNext2} reveal />
+          </label>
+          {next2 && !same && <p className="err">The two new passphrases are different.</p>}
+          <div className="setting">
+            <div className="grow small">Keep unlocked on this phone</div>
+            <Toggle checked={remember} onChange={setRemember} label="Keep unlocked on this phone" />
+          </div>
+          <button className="btn primary block" disabled={!!busy || !cur.trim() || !strong || !same || tidyPassphrase(next) === tidyPassphrase(cur)} onClick={save}>
+            {busy || 'Change passphrase'} <LockKeyhole size={18} />
+          </button>
+          {err && <p className="err">{err}</p>}
+        </div>
+      )}
     </Sheet>
   );
 }

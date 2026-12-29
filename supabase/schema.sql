@@ -39,6 +39,7 @@ create table if not exists public.entries (
   plain jsonb,
   iv text,
   ct text,
+  kid text,
   created_by uuid not null default auth.uid() references auth.users(id),
   updated_by uuid default auth.uid() references auth.users(id),
   created_at timestamptz not null default now(),
@@ -54,6 +55,7 @@ create table if not exists public.updates (
   plain jsonb,
   iv text,
   ct text,
+  kid text,
   created_by uuid not null default auth.uid() references auth.users(id),
   created_at timestamptz not null default now(),
   constraint updates_body check ((plain is not null and ct is null) or (plain is null and iv is not null and ct is not null))
@@ -66,10 +68,14 @@ create table if not exists public.messages (
   channel text not null default 'general' check (char_length(channel) <= 64),
   iv text not null,
   ct text not null,
+  kid text,
   sender uuid not null default auth.uid() references auth.users(id),
   created_at timestamptz not null default now()
 );
 create index if not exists messages_vault_idx on public.messages(vault_id, created_at desc);
+alter table public.entries add column if not exists kid text;
+alter table public.updates add column if not exists kid text;
+alter table public.messages add column if not exists kid text;
 
 create table if not exists public.push_subscriptions (
   endpoint text primary key,
@@ -138,8 +144,13 @@ end $$;
 create or replace function public.touch_entry()
 returns trigger language plpgsql set search_path = public as $$
 begin
-  new.updated_at = now();
-  new.updated_by = coalesce(auth.uid(), new.updated_by);
+  if current_setting('vault.rekey', true) = '1' then
+    new.updated_at = old.updated_at;
+    new.updated_by = old.updated_by;
+  else
+    new.updated_at = now();
+    new.updated_by = coalesce(auth.uid(), new.updated_by);
+  end if;
   new.created_by = old.created_by;
   new.created_at = old.created_at;
   new.vault_id = old.vault_id;
@@ -251,6 +262,7 @@ do $$ begin
   begin alter publication supabase_realtime add table public.updates; exception when others then null; end;
   begin alter publication supabase_realtime add table public.messages; exception when others then null; end;
   begin alter publication supabase_realtime add table public.members; exception when others then null; end;
+  begin alter publication supabase_realtime add table public.vaults; exception when others then null; end;
 end $$;
 alter table public.entries replica identity full;
 alter table public.messages replica identity full;
@@ -492,3 +504,80 @@ grant execute on function public.vault_exists(), public.register_owner(text, tex
   to anon, authenticated;
 grant execute on function public.create_vault(text, jsonb, jsonb, text), public.create_invite(uuid, text, text), public.reset_member_password(uuid, uuid, text)
   to authenticated;
+
+create or replace function public.rekey_vault(p_vault uuid, p_old_salt text, p_kdf jsonb, p_verifier jsonb, p_entries jsonb, p_updates jsonb, p_messages jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_salt text; v_new text := p_kdf->>'salt'; n int; want int;
+begin
+  if not private.is_owner(p_vault) then raise exception 'Only an owner can change the vault passphrase.'; end if;
+  if p_kdf->>'alg' is distinct from 'PBKDF2' or p_kdf->>'hash' is distinct from 'SHA-256' or coalesce((p_kdf->>'iterations')::int, 0) < 100000 or coalesce(char_length(v_new), 0) < 16 then
+    raise exception 'Bad key settings';
+  end if;
+  if jsonb_typeof(p_verifier->'iv') is distinct from 'string' or jsonb_typeof(p_verifier->'ct') is distinct from 'string' then raise exception 'Bad verifier'; end if;
+  if jsonb_typeof(p_entries) <> 'array' or jsonb_typeof(p_updates) <> 'array' or jsonb_typeof(p_messages) <> 'array' then raise exception 'Bad payload'; end if;
+
+  select kdf->>'salt' into v_salt from public.vaults where id = p_vault for update;
+  if v_salt is null or v_salt is distinct from p_old_salt then raise exception 'changed_elsewhere'; end if;
+
+  select count(*) into n from public.entries e where e.vault_id = p_vault and not e.open
+    and not exists (select 1 from jsonb_array_elements(p_entries) x where (x->>'id')::uuid = e.id and not (x->>'open')::boolean and x->>'prev' = e.ct);
+  if n > 0 then raise exception 'changed_elsewhere'; end if;
+  select count(*) into n from public.updates u where u.vault_id = p_vault and u.plain is null
+    and not exists (select 1 from jsonb_array_elements(p_updates) x where (x->>'id')::uuid = u.id and x->>'prev' = u.ct);
+  if n > 0 then raise exception 'changed_elsewhere'; end if;
+  select count(*) into n from public.messages m where m.vault_id = p_vault
+    and not exists (select 1 from jsonb_array_elements(p_messages) x where (x->>'id')::uuid = m.id and x->>'prev' = m.ct);
+  if n > 0 then raise exception 'changed_elsewhere'; end if;
+
+  perform set_config('vault.rekey', '1', true);
+
+  select count(*) into want from jsonb_array_elements(p_entries) x where not (x->>'open')::boolean;
+  update public.entries e set iv = x->>'iv', ct = x->>'ct', kid = v_new
+    from jsonb_array_elements(p_entries) x
+    where e.id = (x->>'id')::uuid and e.vault_id = p_vault and not e.open and not (x->>'open')::boolean and e.ct = x->>'prev';
+  get diagnostics n = row_count;
+  if n <> want then raise exception 'changed_elsewhere'; end if;
+
+  select count(*) into want from jsonb_array_elements(p_entries) x where (x->>'open')::boolean;
+  update public.entries e set plain = x->'plain'
+    from jsonb_array_elements(p_entries) x
+    where e.id = (x->>'id')::uuid and e.vault_id = p_vault and e.open and (x->>'open')::boolean and e.plain = x->'prev' and jsonb_typeof(x->'plain') = 'object';
+  get diagnostics n = row_count;
+  if n <> want then raise exception 'changed_elsewhere'; end if;
+
+  update public.updates u set iv = x->>'iv', ct = x->>'ct', kid = v_new
+    from jsonb_array_elements(p_updates) x
+    where u.id = (x->>'id')::uuid and u.vault_id = p_vault and u.plain is null and u.ct = x->>'prev';
+  get diagnostics n = row_count;
+  if n <> jsonb_array_length(p_updates) then raise exception 'changed_elsewhere'; end if;
+
+  update public.messages m set iv = x->>'iv', ct = x->>'ct', kid = v_new
+    from jsonb_array_elements(p_messages) x
+    where m.id = (x->>'id')::uuid and m.vault_id = p_vault and m.ct = x->>'prev';
+  get diagnostics n = row_count;
+  if n <> jsonb_array_length(p_messages) then raise exception 'changed_elsewhere'; end if;
+
+  update public.vaults set kdf = p_kdf, verifier = p_verifier where id = p_vault;
+  perform set_config('vault.rekey', '', true);
+end $$;
+
+revoke execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb) from public, anon, authenticated;
+grant execute on function public.rekey_vault(uuid, text, jsonb, jsonb, jsonb, jsonb, jsonb) to authenticated;
+
+create or replace function private.check_kid()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.ct is null or current_setting('vault.rekey', true) = '1' then return new; end if;
+  if new.kid is distinct from (select kdf->>'salt' from public.vaults where id = new.vault_id) then
+    raise exception 'passphrase_changed: The vault passphrase was changed. Reopen the app and enter the new one.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists entries_kid on public.entries;
+create trigger entries_kid before insert or update on public.entries for each row execute function private.check_kid();
+drop trigger if exists updates_kid on public.updates;
+create trigger updates_kid before insert or update on public.updates for each row execute function private.check_kid();
+drop trigger if exists messages_kid on public.messages;
+create trigger messages_kid before insert or update on public.messages for each row execute function private.check_kid();
+
+revoke all on function private.check_kid() from public, anon, authenticated;
