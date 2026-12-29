@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient } from '@supabase/supabase-js';
-import webpush from 'web-push';
+import * as webpush from 'web-push';
 
 // Hands the phone the public half of the push key. The key pair is made on
 // first use and kept in the database, readable only with the server key.
