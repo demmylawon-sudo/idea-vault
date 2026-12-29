@@ -312,7 +312,7 @@ function ProjectControls({ e, patch }: { e: Entry; patch: (p: Partial<EntryData>
                   className={`chip ${on ? 'on' : ''}`}
                   onClick={() => patch({ owners: on ? d.owners.filter((x) => x !== m.userId) : [...d.owners, m.userId] })}
                 >
-                  <Avatar member={m} /> {m.displayName || m.email.split('@')[0]}
+                  <Avatar member={m} /> {m.displayName || m.username}
                 </button>
               );
             })}

@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { ArrowRight, Check, KeyRound, LockKeyhole, Mail, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
-import { createVault, sendCode, signOut, unlock, useVault, verifyCode } from '../lib/store';
+import { useEffect, useState } from 'react';
+import { ArrowRight, Check, KeyRound, LockKeyhole, RefreshCw, ShieldCheck, Sparkles, UserPlus } from 'lucide-react';
+import { cleanUsername, createVault, joinWithInvite, registerOwner, signIn, signOut, unlock, usernameOk, useVault, vaultExists } from '../lib/store';
 import { passphraseBits, suggestPassphrase } from '../lib/crypto';
 import type { Kind, Stage } from '../lib/types';
 import { errText, Toggle } from '../components/ui';
@@ -11,74 +11,103 @@ const Mark = () => (
   </div>
 );
 
-// Sign in with a code sent by email -------------------------------------------
+// Sign in with a username and password ---------------------------------------
+type Mode = 'signin' | 'join' | 'setup';
+
 export function SignIn() {
-  const [email, setEmail] = useState('');
+  const [mode, setMode] = useState<Mode>('signin');
+  const [fresh, setFresh] = useState(false);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [password2, setPassword2] = useState('');
   const [code, setCode] = useState('');
-  const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
-  async function send(e?: React.FormEvent) {
-    e?.preventDefault();
-    setErr('');
-    setBusy(true);
-    try {
-      await sendCode(email);
-      setSent(true);
-    } catch (x) {
-      setErr(errText(x));
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function verify(e: React.FormEvent) {
+  useEffect(() => {
+    vaultExists()
+      .then((exists) => {
+        setFresh(!exists);
+        if (!exists) setMode('setup');
+      })
+      .catch(() => {});
+  }, []);
+
+  const creating = mode !== 'signin';
+  const ready = usernameOk(username) && (creating ? password.length >= 10 && password === password2 && code.trim().length >= 8 : password.length > 0);
+
+  async function go(e: React.FormEvent) {
     e.preventDefault();
     setErr('');
     setBusy(true);
     try {
-      await verifyCode(email, code);
+      if (mode === 'signin') await signIn(username, password);
+      else if (mode === 'join') await joinWithInvite(code, username, password);
+      else await registerOwner(code, username, password);
     } catch (x) {
       setErr(errText(x));
       setBusy(false);
     }
   }
+
+  const title = mode === 'signin' ? 'Our ideas, kept close.' : mode === 'join' ? 'Join the vault' : 'Set up the vault';
+  const sub =
+    mode === 'signin'
+      ? 'This vault is invite only. Sign in with your username.'
+      : mode === 'join'
+        ? 'Enter the invite code you were given, then pick a username and password.'
+        : 'Enter the one-time setup code, then pick your username and password. You will be the owner.';
 
   return (
     <div className="center-screen">
       <Mark />
       <div className="eyebrow">Idea Vault</div>
-      <h1 style={{ marginBottom: 10 }}>{sent ? 'Check your email' : 'Our ideas, kept close.'}</h1>
-      <p className="sub" style={{ marginTop: 0, marginBottom: 26 }}>
-        {sent ? `We sent a sign in code to ${email}. It works for a few minutes.` : 'This vault is invite only. Sign in with the email you were invited with.'}
-      </p>
-      {!sent ? (
-        <form className="stack" onSubmit={send}>
+      <h1 style={{ marginBottom: 10 }}>{title}</h1>
+      <p className="sub" style={{ marginTop: 0, marginBottom: 26 }}>{sub}</p>
+      <form className="stack" onSubmit={go}>
+        {creating && (
           <label className="field">
-            <span>Email</span>
-            <input className="input" type="email" inputMode="email" autoComplete="email" autoCapitalize="none" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
+            <span>{mode === 'join' ? 'Invite code' : 'Setup code'}</span>
+            <input className="input" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} autoCapitalize="characters" autoCorrect="off" spellCheck={false} autoComplete="off" placeholder="XXXX-XXXX-XXXX" />
           </label>
-          <button className="btn primary block" disabled={busy || !email.includes('@')}>
-            {busy ? 'Sending' : 'Send me a code'} <Mail size={18} />
-          </button>
-        </form>
-      ) : (
-        <form className="stack" onSubmit={verify}>
-          <input className="input code" inputMode="numeric" autoComplete="one-time-code" maxLength={10} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} placeholder="000000" autoFocus />
-          <button className="btn primary block" disabled={busy || code.length < 6}>
-            {busy ? 'Checking' : 'Sign in'} <ArrowRight size={18} />
-          </button>
-          <div className="row between">
-            <button type="button" className="btn ghost sm" onClick={() => { setSent(false); setCode(''); }}>
-              Use another email
+        )}
+        <label className="field">
+          <span>Username</span>
+          <input className="input" value={username} onChange={(e) => setUsername(cleanUsername(e.target.value))} autoCapitalize="none" autoCorrect="off" spellCheck={false} autoComplete="username" placeholder="lowercase, no spaces" />
+        </label>
+        <label className="field">
+          <span>Password</span>
+          <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={creating ? 'new-password' : 'current-password'} placeholder={creating ? 'At least 10 characters' : ''} />
+        </label>
+        {creating && (
+          <label className="field">
+            <span>Password again</span>
+            <input className="input" type="password" value={password2} onChange={(e) => setPassword2(e.target.value)} autoComplete="new-password" />
+          </label>
+        )}
+        {creating && password2 && password !== password2 && <p className="err">The two passwords are different.</p>}
+        <button className="btn primary block" disabled={busy || !ready}>
+          {busy ? 'One moment' : mode === 'signin' ? 'Sign in' : mode === 'join' ? 'Join' : 'Create my account'} <ArrowRight size={18} />
+        </button>
+        <div className="row between">
+          {mode === 'signin' ? (
+            <button type="button" className="btn ghost sm" onClick={() => { setMode('join'); setErr(''); }}>
+              <UserPlus size={15} /> I have an invite code
             </button>
-            <button type="button" className="btn ghost sm" onClick={() => send()} disabled={busy}>
-              <RefreshCw size={15} /> Send again
+          ) : (
+            <button type="button" className="btn ghost sm" onClick={() => { setMode('signin'); setErr(''); }}>
+              I already have an account
             </button>
-          </div>
-        </form>
-      )}
+          )}
+          {fresh && mode === 'join' && (
+            <button type="button" className="btn ghost sm" onClick={() => setMode('setup')}>
+              I have a setup code
+            </button>
+          )}
+        </div>
+      </form>
       {err && <p className="err">{err}</p>}
+      <p className="tiny muted" style={{ marginTop: 18 }}>Forgot your password? An owner can set a new one for you from the Team screen.</p>
     </div>
   );
 }
@@ -96,11 +125,10 @@ const SEEDS: { title: string; summary: string; building: boolean }[] = [
 ];
 
 export function Setup() {
-  const email = useVault((s) => s.email);
+  const username = useVault((s) => s.username);
   const [step, setStep] = useState(0);
   const [name, setName] = useState('');
   const [vaultName, setVaultName] = useState('Our Vault');
-  const [setupCode, setSetupCode] = useState('');
   const [pass, setPass] = useState('');
   const [pass2, setPass2] = useState('');
   const [remember, setRemember] = useState(true);
@@ -118,7 +146,6 @@ export function Setup() {
         name: vaultName.trim() || 'Our Vault',
         passphrase: pass,
         displayName: name,
-        setupCode,
         remember,
         seeds: seeds
           .filter((s) => s.keep)
@@ -142,7 +169,7 @@ export function Setup() {
         <div className="stack">
           <div className="eyebrow">Step 1 of 3</div>
           <h1>Set up your vault</h1>
-          <p className="sub" style={{ margin: 0 }}>You are the first one here, so you will be its owner. Signed in as {email}.</p>
+          <p className="sub" style={{ margin: 0 }}>You are the first one here, so you will be its owner. Signed in as {username}.</p>
           <label className="field">
             <span>Your name, as the others will see it</span>
             <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Lawon" autoComplete="given-name" />
@@ -151,11 +178,7 @@ export function Setup() {
             <span>Vault name</span>
             <input className="input" value={vaultName} onChange={(e) => setVaultName(e.target.value)} />
           </label>
-          <label className="field">
-            <span>Setup code</span>
-            <input className="input" value={setupCode} onChange={(e) => setSetupCode(e.target.value.toUpperCase())} autoCapitalize="characters" autoCorrect="off" spellCheck={false} placeholder="The one-time code you were given" />
-          </label>
-          <button className="btn primary block" disabled={!name.trim() || !setupCode.trim()} onClick={() => setStep(1)}>
+          <button className="btn primary block" disabled={!name.trim()} onClick={() => setStep(1)}>
             Continue <ArrowRight size={18} />
           </button>
         </div>
@@ -296,13 +319,13 @@ export function Unlock() {
 }
 
 export function NotInvited() {
-  const email = useVault((s) => s.email);
+  const username = useVault((s) => s.username);
   return (
     <div className="center-screen">
       <Mark />
-      <h1 style={{ marginBottom: 10 }}>Not on the list yet</h1>
+      <h1 style={{ marginBottom: 10 }}>Not in the vault</h1>
       <p className="sub" style={{ marginTop: 0 }}>
-        {email} hasn't been invited to this vault. Ask an owner to add this email, then sign in again.
+        {username} isn't a member of this vault anymore. Ask an owner for a new invite code.
       </p>
       <div className="row" style={{ marginTop: 18 }}>
         <button className="btn secondary" onClick={() => location.reload()}>

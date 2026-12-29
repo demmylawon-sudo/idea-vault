@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bell, Bot, Copy, Crown, KeyRound, Lock, LogOut, Plus, Share, ShieldCheck, Smartphone, Trash2, UserPlus, X } from 'lucide-react';
-import { cancelInvite, createConnectorKey, invite, lock, removeMember, renameVault, revokeConnectorKey, setDisplayName, setRole, signOut, useVault } from '../lib/store';
+import { cancelInvite, changePassword, createConnectorKey, invite, lock, removeMember, renameVault, resetMemberPassword, revokeConnectorKey, setDisplayName, setRole, signOut, useVault } from '../lib/store';
+import type { Member } from '../lib/types';
 import { disablePush, enablePush, isIOS, isStandalone, pushState } from '../lib/push';
 import { Avatar, copyText, errText, Sheet, timeAgo, toast, Toggle } from '../components/ui';
 
@@ -12,7 +13,10 @@ export function TeamScreen() {
   const tokens = useVault((s) => s.tokens);
   const isOwner = me?.role === 'owner';
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [email, setEmail] = useState('');
+  const [inviteName, setInviteName] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [resetFor, setResetFor] = useState<Member | null>(null);
+  const [pwOpen, setPwOpen] = useState(false);
   const [inviteRole, setInviteRole] = useState<'member' | 'owner'>('member');
   const [name, setName] = useState(me?.displayName || '');
   const [vname, setVname] = useState(vault?.name || '');
@@ -25,15 +29,18 @@ export function TeamScreen() {
     pushState().then(setPush).catch(() => setPush('unsupported'));
   }, []);
 
-  async function sendInvite() {
+  async function makeInvite() {
     try {
-      await invite(email, inviteRole);
-      toast(`${email} can sign in now`);
-      setEmail('');
-      setInviteOpen(false);
+      setInviteCode(await invite(inviteName, inviteRole));
     } catch (x) {
-      toast(errText(x).includes('duplicate') ? 'Already invited' : errText(x));
+      toast(errText(x));
     }
+  }
+
+  function closeInvite() {
+    setInviteOpen(false);
+    setInviteCode('');
+    setInviteName('');
   }
 
   async function togglePush(on: boolean) {
@@ -82,11 +89,11 @@ export function TeamScreen() {
             <Avatar member={m} size="lg" />
             <div className="grow" style={{ minWidth: 0 }}>
               <div className="row" style={{ gap: 6 }}>
-                <b className="ellipsis">{m.displayName || m.email.split('@')[0]}</b>
+                <b className="ellipsis">{m.displayName || m.username}</b>
                 {m.userId === me?.userId && <span className="tiny muted">you</span>}
                 {m.role === 'owner' && <Crown size={14} style={{ color: 'var(--accent)' }} />}
               </div>
-              <div className="small muted ellipsis">{m.email}</div>
+              <div className="small muted ellipsis">@{m.username}</div>
             </div>
             {isOwner && m.userId !== me?.userId && (
               <div className="row" style={{ gap: 6 }}>
@@ -102,11 +109,14 @@ export function TeamScreen() {
                 >
                   {m.role === 'owner' ? 'Make member' : 'Make owner'}
                 </button>
+                <button className="icon-btn" aria-label={`Set a new password for ${m.displayName || m.username}`} onClick={() => setResetFor(m)}>
+                  <KeyRound size={16} />
+                </button>
                 <button
                   className="icon-btn"
-                  aria-label={`Remove ${m.displayName || m.email}`}
+                  aria-label={`Remove ${m.displayName || m.username}`}
                   onClick={async () => {
-                    if (!confirm(`Remove ${m.displayName || m.email} from the vault? They lose access straight away.`)) return;
+                    if (!confirm(`Remove ${m.displayName || m.username} from the vault? They lose access straight away.`)) return;
                     try {
                       await removeMember(m.userId);
                       toast('Removed');
@@ -122,16 +132,16 @@ export function TeamScreen() {
           </div>
         ))}
         {invites.map((i) => (
-          <div className="setting" key={i.email}>
+          <div className="setting" key={i.id}>
             <span className="avatar lg" style={{ background: 'var(--card-2)', color: 'var(--muted)' }}>
               <UserPlus size={18} />
             </span>
             <div className="grow" style={{ minWidth: 0 }}>
-              <b className="ellipsis">{i.email}</b>
-              <div className="small muted">Invited {timeAgo(i.createdAt)}, not signed in yet</div>
+              <b className="ellipsis">{i.label || 'Invite code'}</b>
+              <div className="small muted">Made {timeAgo(i.createdAt)}, not used yet</div>
             </div>
             {isOwner && (
-              <button className="icon-btn" onClick={() => cancelInvite(i.email)} aria-label="Cancel invite">
+              <button className="icon-btn" onClick={() => cancelInvite(i.id)} aria-label="Cancel invite">
                 <X size={16} />
               </button>
             )}
@@ -139,7 +149,7 @@ export function TeamScreen() {
         ))}
       </div>
       <p className="small muted">
-        New people sign in with their email, then unlock with the vault passphrase. Give them the passphrase in person or on a call, never in a text or email.
+        New people join with a one-time invite code and pick their own username and password. Then they unlock with the vault passphrase. Give the code and the passphrase in person or on a call, never in a text or email.
       </p>
 
       <div className="section">
@@ -239,6 +249,10 @@ export function TeamScreen() {
               <div className="small muted">How to add it to your Home Screen.</div>
             </div>
           </button>
+          <button className="setting" style={{ width: '100%', background: 'none', border: 0, color: 'inherit', textAlign: 'left' }} onClick={() => setPwOpen(true)}>
+            <KeyRound size={20} style={{ flex: 'none', color: 'var(--accent)' }} />
+            <div className="grow" style={{ fontWeight: 600 }}>Change my password</div>
+          </button>
           <button className="setting" style={{ width: '100%', background: 'none', border: 0, color: 'var(--danger)', textAlign: 'left' }} onClick={() => confirm('Sign out on this phone?') && signOut()}>
             <LogOut size={20} style={{ flex: 'none' }} />
             <div className="grow" style={{ fontWeight: 600 }}>Sign out</div>
@@ -265,21 +279,43 @@ export function TeamScreen() {
         </div>
       )}
 
-      <Sheet open={inviteOpen} onClose={() => setInviteOpen(false)}>
+      <Sheet open={inviteOpen} onClose={closeInvite}>
+        {inviteCode ? (
+          <div className="stack">
+            <h2>Their invite code</h2>
+            <p className="sub small" style={{ margin: 0 }}>It works once, for 14 days. You won't see it again, so give it to them now, with the vault passphrase, in person or on a call.</p>
+            <div className="input code" style={{ textAlign: 'center', userSelect: 'all' }}>{inviteCode}</div>
+            <button className="btn secondary block" onClick={() => copyText(inviteCode).then(() => toast('Copied'))}>
+              <Copy size={16} /> Copy code
+            </button>
+            <p className="tiny muted" style={{ margin: 0 }}>They open the app, tap I have an invite code, and pick their own username and password.</p>
+            <button className="btn primary block" onClick={closeInvite}>Done</button>
+          </div>
+        ) : (
         <div className="stack">
           <h2>Invite someone</h2>
-          <p className="sub small" style={{ margin: 0 }}>They sign in with this email, then need the vault passphrase from you to read anything.</p>
-          <input className="input" type="email" inputMode="email" autoCapitalize="none" placeholder="their@email.com" value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />
+          <p className="sub small" style={{ margin: 0 }}>You get a one-time code to give them. They pick their own username and password, then need the vault passphrase from you to read anything.</p>
+          <input className="input" placeholder="Their name, for example Tanaka" value={inviteName} onChange={(e) => setInviteName(e.target.value)} autoFocus />
           <div className="seg">
             <button className={inviteRole === 'member' ? 'on' : ''} onClick={() => setInviteRole('member')}>Member</button>
             <button className={inviteRole === 'owner' ? 'on' : ''} onClick={() => setInviteRole('owner')}>Owner</button>
           </div>
           <p className="tiny muted" style={{ margin: 0 }}>Owners can invite and remove people. Members can do everything else.</p>
-          <button className="btn primary block" disabled={!/^\S+@\S+\.\S+$/.test(email)} onClick={sendInvite}>
-            Add to the vault
+          <button className="btn primary block" disabled={!inviteName.trim()} onClick={makeInvite}>
+            Make an invite code
           </button>
         </div>
+        )}
       </Sheet>
+
+      <PasswordSheet
+        open={pwOpen || !!resetFor}
+        who={resetFor}
+        onClose={() => {
+          setPwOpen(false);
+          setResetFor(null);
+        }}
+      />
 
       <ConnectorSheet open={keyOpen} onClose={() => setKeyOpen(false)} />
       <InstallSheet open={installOpen} onClose={() => setInstallOpen(false)} />
@@ -385,6 +421,46 @@ export function InstallSheet({ open, onClose }: { open: boolean; onClose: () => 
           <li>Under Team, switch on notifications.</li>
         </ol>
         <button className="btn primary block" onClick={onClose}>Got it</button>
+      </div>
+    </Sheet>
+  );
+}
+
+function PasswordSheet({ open, who, onClose }: { open: boolean; who: Member | null; onClose: () => void }) {
+  const [pw, setPw] = useState('');
+  const [pw2, setPw2] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!open) {
+      setPw('');
+      setPw2('');
+    }
+  }, [open]);
+  async function save() {
+    setBusy(true);
+    try {
+      if (who) await resetMemberPassword(who.userId, pw);
+      else await changePassword(pw);
+      toast(who ? `New password set for ${who.displayName || who.username}` : 'Password changed');
+      onClose();
+    } catch (x) {
+      toast(errText(x));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Sheet open={open} onClose={onClose}>
+      <div className="stack">
+        <h2>{who ? `New password for ${who.displayName || who.username}` : 'Change my password'}</h2>
+        <p className="sub small" style={{ margin: 0 }}>
+          {who ? 'Use this if they forgot theirs. Tell them the new one in person, and they can change it after signing in.' : 'At least 10 characters. This is your sign-in password, not the vault passphrase.'}
+        </p>
+        <input className="input" type="password" autoComplete="new-password" placeholder="New password" value={pw} onChange={(e) => setPw(e.target.value)} autoFocus />
+        <input className="input" type="password" autoComplete="new-password" placeholder="Type it again" value={pw2} onChange={(e) => setPw2(e.target.value)} />
+        <button className="btn primary block" disabled={busy || pw.length < 10 || pw !== pw2} onClick={save}>
+          {busy ? 'Saving' : 'Save password'}
+        </button>
       </div>
     </Sheet>
   );

@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { createHash, randomUUID } from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { randomUUID } from 'node:crypto';
+import { db } from './_db.js';
 
 // Idea Vault connector (Model Context Protocol, stateless HTTP).
 // Works with Claude (custom connector URL with the key in the path) and
@@ -8,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 // It can only see projects and ideas someone switched to "Claude can read".
 // Private items and all chat messages stay encrypted and out of reach.
 
-type Ctx = { admin: SupabaseClient; vaultId: string; userId: string; label: string };
+type Ctx = { client: SupabaseClient; key: string; label: string };
 type Json = Record<string, unknown>;
 
 const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -84,23 +85,31 @@ const str = (v: unknown, max = 4000) => (typeof v === 'string' ? v.slice(0, max)
 const num = (v: unknown, lo: number, hi: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : undefined);
 const isId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v);
 
-async function auth(req: VercelRequest, admin: SupabaseClient): Promise<Ctx | null> {
+async function auth(req: VercelRequest, client: SupabaseClient): Promise<Ctx | null> {
   const fromPath = typeof req.query.key === 'string' ? req.query.key : '';
   const fromHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const key = fromPath || fromHeader;
   if (!key || key.length < 20 || key.length > 200) return null;
-  const hash = createHash('sha256').update(key).digest('hex');
-  const { data: t } = await admin.from('connector_tokens').select('id, vault_id, user_id, label').eq('token_hash', hash).single();
-  if (!t) return null;
-  const { data: m } = await admin.from('members').select('user_id').eq('vault_id', t.vault_id).eq('user_id', t.user_id).single();
-  if (!m) return null; // person was removed from the vault
-  admin.from('connector_tokens').update({ last_used_at: new Date().toISOString() }).eq('id', t.id).then(() => {});
-  return { admin, vaultId: t.vault_id, userId: t.user_id, label: t.label };
+  // The database checks the key, and that its owner is still in the vault.
+  const { data, error } = await client.rpc('mcp_call', { p_key: key, p_op: 'whoami', p_args: {} });
+  if (error || !data) return null;
+  return { client, key, label: String((data as Json).label || 'Connector') };
 }
 
-async function loadOpen(ctx: Ctx, id: string) {
-  const { data } = await ctx.admin.from('entries').select('id, kind, plain, created_at, updated_at').eq('id', id).eq('vault_id', ctx.vaultId).eq('open', true).single();
-  return data as { id: string; kind: string; plain: Json; created_at: string; updated_at: string } | null;
+async function call(ctx: Ctx, op: string, args: Json): Promise<Json> {
+  const { data, error } = await ctx.client.rpc('mcp_call', { p_key: ctx.key, p_op: op, p_args: args });
+  if (error) throw new Error(error.message);
+  return data as Json;
+}
+
+type Row = { id: string; kind: string; plain: Json; updated_at: string; created_at: string };
+
+async function loadOpen(ctx: Ctx, id: string): Promise<(Row & { notes: { at: string; plain: Json }[] }) | null> {
+  try {
+    return (await call(ctx, 'get', { id })) as unknown as Row & { notes: { at: string; plain: Json }[] };
+  } catch {
+    return null;
+  }
 }
 
 function brief(e: { id: string; kind: string; plain: Json; updated_at: string }) {
@@ -119,23 +128,16 @@ function brief(e: { id: string; kind: string; plain: Json; updated_at: string })
 }
 
 async function callTool(ctx: Ctx, name: string, args: Json): Promise<unknown> {
-  const { admin } = ctx;
   if (name === 'list_projects') {
-    const kind = args.kind === 'project' || args.kind === 'idea' ? args.kind : null;
-    let q = admin.from('entries').select('id, kind, plain, updated_at').eq('vault_id', ctx.vaultId).eq('open', true).order('updated_at', { ascending: false });
-    if (kind) q = q.eq('kind', kind);
-    const { data } = await q;
-    let pq = admin.from('entries').select('id', { count: 'exact', head: true }).eq('vault_id', ctx.vaultId).eq('open', false);
-    if (kind) pq = pq.eq('kind', kind);
-    const { count } = await pq;
-    return { shared: (data || []).map(brief), private_items_not_shown: count || 0 };
+    const kind = args.kind === 'project' || args.kind === 'idea' ? args.kind : '';
+    const out = await call(ctx, 'list', { kind });
+    return { shared: ((out.shared as Row[]) || []).map(brief), private_items_not_shown: Number(out.private_count) || 0 };
   }
   if (!isId(args.id) && name !== 'add_idea') throw new Error('Pass the id from list_projects.');
 
   if (name === 'get_project') {
     const e = await loadOpen(ctx, args.id as string);
     if (!e) throw new Error('No shared item with that id. It may be private.');
-    const { data: notes } = await admin.from('updates').select('plain, created_at').eq('entry_id', e.id).not('plain', 'is', null).order('created_at', { ascending: false }).limit(30);
     const p = e.plain || {};
     return {
       ...brief(e),
@@ -143,7 +145,7 @@ async function callTool(ctx: Ctx, name: string, args: Json): Promise<unknown> {
       notes: p.notes,
       links: p.links,
       created_at: e.created_at,
-      progress_notes: (notes || []).map((n) => ({ at: n.created_at, ...(n.plain as Json) })),
+      progress_notes: (e.notes || []).map((n) => ({ at: n.at, ...(n.plain || {}) })),
     };
   }
 
@@ -154,9 +156,8 @@ async function callTool(ctx: Ctx, name: string, args: Json): Promise<unknown> {
     if (!text) throw new Error('text is required');
     const progress = num(args.progress, 0, 100);
     const plain: Json = { text, via: ctx.label, ...(progress !== undefined ? { progress } : {}) };
-    const { error } = await admin.from('updates').insert({ id: randomUUID(), vault_id: ctx.vaultId, entry_id: e.id, plain, created_by: ctx.userId });
-    if (error) throw new Error(error.message);
-    if (progress !== undefined) await admin.from('entries').update({ plain: { ...e.plain, progress }, updated_by: ctx.userId }).eq('id', e.id).eq('open', true);
+    await call(ctx, 'add_note', { id: e.id, plain });
+    if (progress !== undefined) await call(ctx, 'set_plain', { id: e.id, plain: { ...e.plain, progress } });
     return { ok: true };
   }
 
@@ -179,8 +180,7 @@ async function callTool(ctx: Ctx, name: string, args: Json): Promise<unknown> {
       p.liveUrl = live;
     }
     if (notes) p.notes = [String(p.notes || ''), notes].filter(Boolean).join('\n\n').slice(0, 20000);
-    const { error } = await admin.from('entries').update({ plain: p, updated_by: ctx.userId }).eq('id', e.id).eq('open', true);
-    if (error) throw new Error(error.message);
+    await call(ctx, 'set_plain', { id: e.id, plain: p });
     return { ok: true, item: brief({ ...e, plain: p }) };
   }
 
@@ -205,8 +205,7 @@ async function callTool(ctx: Ctx, name: string, args: Json): Promise<unknown> {
       images: [],
     };
     const id = randomUUID();
-    const { error } = await admin.from('entries').insert({ id, vault_id: ctx.vaultId, kind: 'idea', open: true, plain, created_by: ctx.userId, updated_by: ctx.userId });
-    if (error) throw new Error(error.message);
+    await call(ctx, 'add_idea', { id, plain });
     return { ok: true, id };
   }
   throw new Error(`Unknown tool ${name}`);
@@ -257,11 +256,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('cache-control', 'no-store');
   if (req.method === 'GET' || req.method === 'DELETE') return res.status(405).setHeader('allow', 'POST').end();
   if (req.method !== 'POST') return res.status(405).end();
-  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-  const service = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !service) return res.status(503).json({ error: 'not configured' });
-  const admin = createClient(url, service, { auth: { persistSession: false } });
-  const ctx = await auth(req, admin);
+  const client = db();
+  if (!client) return res.status(503).json({ error: 'not configured' });
+  const ctx = await auth(req, client);
   if (!ctx) return res.status(401).json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unknown or revoked connector key' } });
 
   let body: unknown = req.body;

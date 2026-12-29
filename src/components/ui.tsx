@@ -68,7 +68,7 @@ export function initials(name: string) {
 }
 export function Avatar({ member, userId, size }: { member?: Member | null; userId?: string; size?: 'lg' }) {
   const id = member?.userId || userId || 'x';
-  const name = member?.displayName || member?.email || '?';
+  const name = member?.displayName || member?.username || '?';
   return (
     <span className={`avatar ${size || ''}`} style={{ background: colorFor(id) }} aria-hidden>
       {initials(name)}

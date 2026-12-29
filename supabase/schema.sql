@@ -17,7 +17,7 @@ create table if not exists public.vaults (
 create table if not exists public.members (
   vault_id uuid not null references public.vaults(id) on delete cascade,
   user_id uuid not null references auth.users(id) on delete cascade,
-  email text not null,
+  username text not null check (username ~ '^[a-z0-9_.]{3,20}$'),
   display_name text check (display_name is null or char_length(display_name) <= 40),
   role text not null check (role in ('owner','member')),
   created_at timestamptz not null default now(),
@@ -25,12 +25,14 @@ create table if not exists public.members (
 );
 
 create table if not exists public.invites (
+  id uuid primary key default gen_random_uuid(),
   vault_id uuid not null references public.vaults(id) on delete cascade,
-  email text not null check (email = lower(email) and position('@' in email) > 1),
+  code_sha256 text not null unique,          -- one-time invite code, hashed
+  label text check (label is null or char_length(label) <= 40),
   role text not null default 'member' check (role in ('owner','member')),
-  invited_by uuid not null default auth.uid() references auth.users(id),
+  invited_by uuid not null default auth.uid() references auth.users(id) on delete cascade,
   created_at timestamptz not null default now(),
-  primary key (vault_id, email)
+  expires_at timestamptz not null default now() + interval '14 days'
 );
 
 -- Ideas and projects. Everything a person types lives in ct, encrypted on the phone.
@@ -97,7 +99,7 @@ create table if not exists public.connector_tokens (
   last_used_at timestamptz
 );
 
--- Server only settings (push keys). No policies, so only the server key can read it.
+-- Server only settings (setup code hash, server key hash, push keys). No policies: only database functions read it.
 create table if not exists public.app_secrets (
   key text primary key,
   value text not null
@@ -125,58 +127,7 @@ returns boolean language sql stable security definer set search_path = public as
   select exists (select 1 from public.vaults);
 $$;
 
--- First person to sign in on a fresh deployment creates the vault and becomes its owner.
--- If app_secrets holds setup_code_sha256, they must also enter that one-time setup code,
--- so a stranger who finds the address first can't claim the vault.
-drop function if exists public.create_vault(text, jsonb, jsonb, text);
-create or replace function public.create_vault(p_name text, p_kdf jsonb, p_verifier jsonb, p_display_name text, p_setup_code text default null)
-returns uuid language plpgsql security definer set search_path = public, extensions as $$
-declare v_id uuid; v_email text; v_hash text;
-begin
-  if auth.uid() is null then raise exception 'not signed in'; end if;
-  perform pg_advisory_xact_lock(4242);
-  if exists (select 1 from public.vaults) then raise exception 'vault already exists'; end if;
-  select value into v_hash from public.app_secrets where key = 'setup_code_sha256';
-  if v_hash is not null and (p_setup_code is null or encode(extensions.digest(upper(trim(p_setup_code)), 'sha256'), 'hex') <> v_hash) then
-    raise exception 'That setup code is not right.';
-  end if;
-  select email into v_email from auth.users where id = auth.uid();
-  insert into public.vaults(name, kdf, verifier, created_by) values (p_name, p_kdf, p_verifier, auth.uid()) returning id into v_id;
-  insert into public.members(vault_id, user_id, email, display_name, role)
-    values (v_id, auth.uid(), lower(v_email), nullif(trim(p_display_name), ''), 'owner');
-  delete from public.app_secrets where key = 'setup_code_sha256';
-  return v_id;
-end $$;
-
--- Sign-up gate (Supabase Auth "Before User Created" hook). Once the vault exists,
--- only invited emails can create an account. Turn it on under Authentication > Hooks.
-create or replace function public.hook_before_user_created(event jsonb)
-returns jsonb language plpgsql security definer set search_path = public as $$
-declare v_email text := lower(coalesce(event->'user'->>'email', ''));
-begin
-  if not exists (select 1 from public.vaults) then return '{}'::jsonb; end if;
-  if exists (select 1 from public.invites where email = v_email) then return '{}'::jsonb; end if;
-  return jsonb_build_object('error', jsonb_build_object('http_code', 403, 'message', 'This vault is invite only.'));
-end $$;
-revoke execute on function public.hook_before_user_created(jsonb) from anon, authenticated, public;
-grant usage on schema public to supabase_auth_admin;
-grant execute on function public.hook_before_user_created(jsonb) to supabase_auth_admin;
-
--- Turns any invites for the signed in email into memberships.
-create or replace function public.accept_invites()
-returns integer language plpgsql security definer set search_path = public as $$
-declare v_email text; n integer;
-begin
-  if auth.uid() is null then return 0; end if;
-  select lower(email) into v_email from auth.users where id = auth.uid() and email_confirmed_at is not null;
-  if v_email is null then return 0; end if;
-  insert into public.members(vault_id, user_id, email, role)
-    select i.vault_id, auth.uid(), v_email, i.role from public.invites i where i.email = v_email
-    on conflict (vault_id, user_id) do nothing;
-  get diagnostics n = row_count;
-  delete from public.invites where email = v_email;
-  return n;
-end $$;
+-- Sign-up, invites, server and connector functions are further down, after the tables' rules.
 
 -- Owners change roles; the last owner can't step down.
 create or replace function public.set_role(p_vault uuid, p_user uuid, p_role text)
@@ -238,7 +189,11 @@ drop policy if exists members_self_update on public.members;
 create policy members_self_update on public.members for update to authenticated using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
 
 drop policy if exists invites_owner on public.invites;
-create policy invites_owner on public.invites for all to authenticated using (private.is_owner(vault_id)) with check (private.is_owner(vault_id) and invited_by = (select auth.uid()));
+drop policy if exists invites_owner_read on public.invites;
+create policy invites_owner_read on public.invites for select to authenticated using (private.is_owner(vault_id));
+drop policy if exists invites_owner_delete on public.invites;
+create policy invites_owner_delete on public.invites for delete to authenticated using (private.is_owner(vault_id));
+revoke insert, update on public.invites from authenticated;
 
 drop policy if exists entries_read on public.entries;
 create policy entries_read on public.entries for select to authenticated using (private.is_member(vault_id));
@@ -287,16 +242,10 @@ grant update (plain, iv, ct) on public.updates to authenticated;
 revoke update on public.connector_tokens from authenticated, anon;
 revoke all on public.app_secrets from authenticated, anon;
 revoke all on public.vaults, public.members, public.invites, public.entries, public.updates, public.messages, public.push_subscriptions, public.connector_tokens from anon;
-revoke execute on function public.create_vault(text, jsonb, jsonb, text, text) from anon, public;
-revoke execute on function public.accept_invites() from anon, public;
 revoke execute on function public.set_role(uuid, uuid, text) from anon, public;
 revoke execute on function public.remove_member(uuid, uuid) from anon, public;
-revoke execute on function public.vault_exists() from anon, public;
-grant execute on function public.create_vault(text, jsonb, jsonb, text, text) to authenticated;
-grant execute on function public.accept_invites() to authenticated;
 grant execute on function public.set_role(uuid, uuid, text) to authenticated;
 grant execute on function public.remove_member(uuid, uuid) to authenticated;
-grant execute on function public.vault_exists() to authenticated;
 revoke execute on function private.is_member(uuid) from anon, public;
 revoke execute on function private.is_owner(uuid) from anon, public;
 grant execute on function private.is_member(uuid) to authenticated;
@@ -307,7 +256,8 @@ revoke execute on function public.touch_entry() from anon, authenticated, public
 create index if not exists members_user_idx on public.members(user_id);
 create index if not exists vaults_created_by_idx on public.vaults(created_by);
 create index if not exists invites_invited_by_idx on public.invites(invited_by);
-create index if not exists invites_email_idx on public.invites(email);
+create index if not exists invites_vault_idx on public.invites(vault_id);
+create unique index if not exists members_username_idx on public.members(vault_id, username);
 create index if not exists entries_created_by_idx on public.entries(created_by);
 create index if not exists entries_updated_by_idx on public.entries(updated_by);
 create index if not exists updates_vault_idx on public.updates(vault_id);
@@ -346,3 +296,235 @@ create policy vault_files_delete on storage.objects for delete to authenticated
 -- Older copies of this schema kept the helpers in public.
 drop function if exists public.is_member(uuid);
 drop function if exists public.is_owner(uuid);
+drop function if exists public.accept_invites();
+drop function if exists public.hook_before_user_created(jsonb);
+
+-- Sign-up, invites, notifications and connectors -------------------------------
+-- Accounts use a username and password. There is no email anywhere.
+-- Helpers kept out of the API ---------------------------------------------
+create or replace function private.norm_code(t text) returns text language sql immutable set search_path = public as $$
+  select upper(regexp_replace(coalesce(t, ''), '[^A-Za-z0-9]', '', 'g'));
+$$;
+
+create or replace function private.login_email(p_username text) returns text language sql immutable set search_path = public as $$
+  select lower(trim(p_username)) || '@idea-vault.invalid';
+$$;
+
+-- Accounts are only ever created here. A trigger on auth.users blocks every other way in.
+create or replace function private.make_login(p_username text, p_password text)
+returns uuid language plpgsql security definer set search_path = public, extensions as $$
+declare v_id uuid := gen_random_uuid(); v_user text := lower(trim(coalesce(p_username, ''))); v_email text;
+begin
+  if v_user !~ '^[a-z0-9_.]{3,20}$' then raise exception 'Usernames are 3 to 20 letters, numbers, dots or underscores.'; end if;
+  if char_length(coalesce(p_password, '')) < 10 then raise exception 'Use a password of at least 10 characters.'; end if;
+  if octet_length(p_password) > 72 then raise exception 'That password is too long.'; end if;
+  v_email := private.login_email(v_user);
+  if exists (select 1 from auth.users where email = v_email) then raise exception 'That username is taken.'; end if;
+  perform set_config('idea_vault.registering', 'on', true);
+  insert into auth.users (instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
+    raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+    confirmation_token, recovery_token, email_change_token_new, email_change, email_change_token_current,
+    reauthentication_token, phone_change, phone_change_token, is_sso_user, is_anonymous)
+  values ('00000000-0000-0000-0000-000000000000', v_id, 'authenticated', 'authenticated', v_email,
+    extensions.crypt(p_password, extensions.gen_salt('bf', 10)), now(),
+    '{"provider":"email","providers":["email"]}'::jsonb, jsonb_build_object('username', v_user), now(), now(),
+    '', '', '', '', '', '', '', '', false, false);
+  insert into auth.identities (provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+  values (v_id::text, v_id, jsonb_build_object('sub', v_id::text, 'email', v_email, 'email_verified', true), 'email', now(), now(), now());
+  perform set_config('idea_vault.registering', 'off', true);
+  return v_id;
+end $$;
+
+create or replace function private.signup_gate() returns trigger language plpgsql set search_path = public as $$
+begin
+  if coalesce(current_setting('idea_vault.registering', true), '') <> 'on' then
+    raise exception 'This vault is invite only.';
+  end if;
+  return new;
+end $$;
+drop trigger if exists idea_vault_signup_gate on auth.users;
+create trigger idea_vault_signup_gate before insert on auth.users for each row execute function private.signup_gate();
+
+create or replace function private.server_ok(p_key text) returns boolean language sql stable security definer set search_path = public, extensions as $$
+  select exists (select 1 from public.app_secrets where key = 'server_key_sha256' and value = encode(extensions.digest(coalesce(p_key, ''), 'sha256'), 'hex'));
+$$;
+
+revoke all on function private.norm_code(text), private.login_email(text), private.make_login(text, text), private.signup_gate(), private.server_ok(text) from public, anon, authenticated;
+grant usage on schema private to supabase_auth_admin;
+grant execute on function private.signup_gate() to supabase_auth_admin;
+
+-- Sign up and invites -----------------------------------------------------
+create or replace function public.vault_exists()
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.vaults);
+$$;
+
+-- First owner: the one-time setup code makes the account. The vault comes next.
+create or replace function public.register_owner(p_setup_code text, p_username text, p_password text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare v_hash text; v_id uuid;
+begin
+  perform pg_advisory_xact_lock(4242);
+  if exists (select 1 from public.vaults) then raise exception 'This vault is already set up. Sign in instead.'; end if;
+  select value into v_hash from public.app_secrets where key = 'setup_code_sha256';
+  if v_hash is null then raise exception 'This vault already has an owner. Sign in instead.'; end if;
+  if encode(extensions.digest(private.norm_code(p_setup_code), 'sha256'), 'hex') <> v_hash then raise exception 'That setup code is not right.'; end if;
+  v_id := private.make_login(p_username, p_password);
+  insert into public.app_secrets(key, value) values ('owner_user', v_id::text) on conflict (key) do update set value = excluded.value;
+  delete from public.app_secrets where key = 'setup_code_sha256';
+end $$;
+
+drop function if exists public.create_vault(text, jsonb, jsonb, text, text);
+drop function if exists public.create_vault(text, jsonb, jsonb, text);
+create or replace function public.create_vault(p_name text, p_kdf jsonb, p_verifier jsonb, p_display_name text)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare v_id uuid; v_user text;
+begin
+  if auth.uid() is null then raise exception 'not signed in'; end if;
+  perform pg_advisory_xact_lock(4242);
+  if exists (select 1 from public.vaults) then raise exception 'vault already exists'; end if;
+  if not exists (select 1 from public.app_secrets where key = 'owner_user' and value = auth.uid()::text) then
+    raise exception 'Only the account made with the setup code can create the vault.';
+  end if;
+  select raw_user_meta_data->>'username' into v_user from auth.users where id = auth.uid();
+  insert into public.vaults(name, kdf, verifier, created_by) values (p_name, p_kdf, p_verifier, auth.uid()) returning id into v_id;
+  insert into public.members(vault_id, user_id, username, display_name, role)
+    values (v_id, auth.uid(), v_user, nullif(trim(p_display_name), ''), 'owner');
+  delete from public.app_secrets where key = 'owner_user';
+  return v_id;
+end $$;
+
+-- Owners make an invite code. It is shown once and works once.
+create or replace function public.create_invite(p_vault uuid, p_label text, p_role text default 'member')
+returns text language plpgsql security definer set search_path = public, extensions as $$
+declare v_alpha text := 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; v_bytes bytea := extensions.gen_random_bytes(12); v_code text := ''; i int;
+begin
+  if not private.is_owner(p_vault) then raise exception 'only owners can invite people'; end if;
+  if p_role not in ('owner','member') then raise exception 'bad role'; end if;
+  for i in 0..11 loop
+    v_code := v_code || substr(v_alpha, (get_byte(v_bytes, i) % 31) + 1, 1);
+    if i in (3, 7) then v_code := v_code || '-'; end if;
+  end loop;
+  insert into public.invites(vault_id, code_sha256, label, role, invited_by)
+    values (p_vault, encode(extensions.digest(private.norm_code(v_code), 'sha256'), 'hex'), nullif(left(trim(coalesce(p_label, '')), 40), ''), p_role, auth.uid());
+  return v_code;
+end $$;
+
+create or replace function public.join_with_invite(p_code text, p_username text, p_password text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+declare v_inv public.invites; v_id uuid;
+begin
+  select * into v_inv from public.invites
+    where code_sha256 = encode(extensions.digest(private.norm_code(p_code), 'sha256'), 'hex') and expires_at > now()
+    for update;
+  if v_inv.id is null then raise exception 'That invite code is not right, or it has expired.'; end if;
+  v_id := private.make_login(p_username, p_password);
+  insert into public.members(vault_id, user_id, username, display_name, role)
+    values (v_inv.vault_id, v_id, lower(trim(p_username)), v_inv.label, v_inv.role);
+  delete from public.invites where id = v_inv.id;
+end $$;
+
+-- Owners can set a new password for someone who forgot theirs.
+create or replace function public.reset_member_password(p_vault uuid, p_user uuid, p_password text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not private.is_owner(p_vault) then raise exception 'only owners can reset passwords'; end if;
+  if not exists (select 1 from public.members where vault_id = p_vault and user_id = p_user) then raise exception 'not in this vault'; end if;
+  if char_length(coalesce(p_password, '')) < 10 then raise exception 'Use a password of at least 10 characters.'; end if;
+  if octet_length(p_password) > 72 then raise exception 'That password is too long.'; end if;
+  update auth.users set encrypted_password = extensions.crypt(p_password, extensions.gen_salt('bf', 10)), updated_at = now() where id = p_user;
+end $$;
+
+-- Server functions (notifications). They need the server key Vercel holds. -----
+create or replace function public.push_targets(p_key text, p_vault uuid, p_exclude uuid)
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin
+  if not private.server_ok(p_key) then raise exception 'forbidden'; end if;
+  return jsonb_build_object(
+    'vapid_public', (select value from public.app_secrets where key = 'vapid_public'),
+    'vapid_private', (select value from public.app_secrets where key = 'vapid_private'),
+    'subs', coalesce((select jsonb_agg(jsonb_build_object('endpoint', s.endpoint, 'p256dh', s.p256dh, 'auth', s.auth))
+      from public.push_subscriptions s where s.vault_id = p_vault and s.user_id <> p_exclude), '[]'::jsonb));
+end $$;
+
+create or replace function public.push_drop(p_key text, p_endpoint text)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if not private.server_ok(p_key) then raise exception 'forbidden'; end if;
+  delete from public.push_subscriptions where endpoint = p_endpoint;
+end $$;
+
+create or replace function public.push_vapid(p_key text, p_public text, p_private text)
+returns text language plpgsql security definer set search_path = public as $$
+begin
+  if not private.server_ok(p_key) then raise exception 'forbidden'; end if;
+  perform pg_advisory_xact_lock(4343);
+  if not exists (select 1 from public.app_secrets where key = 'vapid_public') then
+    insert into public.app_secrets(key, value) values ('vapid_public', p_public), ('vapid_private', p_private);
+  end if;
+  return (select value from public.app_secrets where key = 'vapid_public');
+end $$;
+
+-- Connector functions (Claude, Lovable). The connector key itself is the credential. ---
+create or replace function private.mcp_ctx(p_key text, out token_id uuid, out vault_id uuid, out user_id uuid, out label text)
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if p_key is null or char_length(p_key) < 20 or char_length(p_key) > 200 then raise exception 'unknown key'; end if;
+  select t.id, t.vault_id, t.user_id, t.label into token_id, vault_id, user_id, label
+    from public.connector_tokens t
+    join public.members m on m.vault_id = t.vault_id and m.user_id = t.user_id
+    where t.token_hash = encode(extensions.digest(p_key, 'sha256'), 'hex');
+  if token_id is null then raise exception 'unknown key'; end if;
+end $$;
+revoke all on function private.mcp_ctx(text) from public, anon, authenticated;
+
+create or replace function public.mcp_call(p_key text, p_op text, p_args jsonb default '{}'::jsonb)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; v_id uuid; v_out jsonb; v_kind text;
+begin
+  select * into c from private.mcp_ctx(p_key);
+  update public.connector_tokens set last_used_at = now() where id = c.token_id;
+  if p_op = 'whoami' then
+    return jsonb_build_object('label', c.label);
+  elsif p_op = 'list' then
+    v_kind := nullif(p_args->>'kind', '');
+    return jsonb_build_object(
+      'shared', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'kind', e.kind, 'plain', e.plain, 'updated_at', e.updated_at, 'created_at', e.created_at) order by e.updated_at desc)
+        from public.entries e where e.vault_id = c.vault_id and e.open and (v_kind is null or e.kind = v_kind)), '[]'::jsonb),
+      'private_count', (select count(*) from public.entries e where e.vault_id = c.vault_id and not e.open and (v_kind is null or e.kind = v_kind)));
+  end if;
+  v_id := (p_args->>'id')::uuid;
+  if p_op = 'add_idea' then
+    insert into public.entries(id, vault_id, kind, open, plain, created_by, updated_by)
+      values (v_id, c.vault_id, 'idea', true, p_args->'plain', c.user_id, c.user_id);
+    return jsonb_build_object('ok', true, 'id', v_id);
+  end if;
+  if not exists (select 1 from public.entries e where e.id = v_id and e.vault_id = c.vault_id and e.open) then
+    raise exception 'No shared item with that id. It may be private.';
+  end if;
+  if p_op = 'get' then
+    select jsonb_build_object('id', e.id, 'kind', e.kind, 'plain', e.plain, 'updated_at', e.updated_at, 'created_at', e.created_at,
+      'notes', coalesce((select jsonb_agg(x.j) from (select jsonb_build_object('at', u.created_at, 'plain', u.plain) j from public.updates u
+        where u.entry_id = e.id and u.plain is not null order by u.created_at desc limit 30) x), '[]'::jsonb))
+      into v_out from public.entries e where e.id = v_id;
+    return v_out;
+  elsif p_op = 'set_plain' then
+    update public.entries set plain = p_args->'plain', updated_by = c.user_id where id = v_id and open;
+    return jsonb_build_object('ok', true);
+  elsif p_op = 'add_note' then
+    insert into public.updates(id, vault_id, entry_id, plain, created_by) values (gen_random_uuid(), c.vault_id, v_id, p_args->'plain', c.user_id);
+    return jsonb_build_object('ok', true);
+  end if;
+  raise exception 'unknown op';
+end $$;
+
+-- Who can call what ---------------------------------------------------------
+revoke execute on function public.vault_exists(), public.register_owner(text, text, text), public.create_vault(text, jsonb, jsonb, text),
+  public.create_invite(uuid, text, text), public.join_with_invite(text, text, text), public.reset_member_password(uuid, uuid, text),
+  public.push_targets(text, uuid, uuid), public.push_drop(text, text), public.push_vapid(text, text, text), public.mcp_call(text, text, jsonb)
+  from public, anon, authenticated;
+grant execute on function public.vault_exists(), public.register_owner(text, text, text), public.join_with_invite(text, text, text),
+  public.push_targets(text, uuid, uuid), public.push_drop(text, text), public.push_vapid(text, text, text), public.mcp_call(text, text, jsonb)
+  to anon, authenticated;
+grant execute on function public.create_vault(text, jsonb, jsonb, text), public.create_invite(uuid, text, text), public.reset_member_password(uuid, uuid, text)
+  to authenticated;

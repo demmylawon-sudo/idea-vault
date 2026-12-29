@@ -59,13 +59,13 @@ export type Message = {
 
 export type Member = {
   userId: string;
-  email: string;
+  username: string;
   displayName: string | null;
   role: Role;
   createdAt: string;
 };
 
-export type Invite = { email: string; role: Role; createdAt: string };
+export type Invite = { id: string; label: string | null; role: Role; createdAt: string; expiresAt: string };
 
 export type Vault = {
   id: string;

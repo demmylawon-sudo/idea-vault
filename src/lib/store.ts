@@ -7,13 +7,20 @@ import { blankEntry, type Entry, type EntryData, type Invite, type Kind, type Me
 
 export type Phase = 'boot' | 'unconfigured' | 'signedOut' | 'setup' | 'notInvited' | 'locked' | 'loading' | 'ready';
 
+// Sign-in uses a username. Supabase wants an email shape, so each username maps to
+// an address on a reserved domain that can never receive mail. Nobody sees it.
+const LOGIN_DOMAIN = 'idea-vault.invalid';
+const loginEmail = (username: string) => `${username.trim().toLowerCase()}@${LOGIN_DOMAIN}`;
+export const cleanUsername = (u: string) => u.trim().toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 20);
+export const usernameOk = (u: string) => /^[a-z0-9_.]{3,20}$/.test(u);
+
 export type ConnectorToken = { id: string; label: string; createdAt: string; lastUsedAt: string | null };
 
 type State = {
   phase: Phase;
   session: Session | null;
   userId: string | null;
-  email: string | null;
+  username: string | null;
   vault: Vault | null;
   me: Member | null;
   members: Member[];
@@ -30,7 +37,7 @@ let state: State = {
   phase: 'boot',
   session: null,
   userId: null,
-  email: null,
+  username: null,
   vault: null,
   me: null,
   members: [],
@@ -113,9 +120,9 @@ async function messageFromRow(r: MessageRow): Promise<Message> {
   }
 }
 
-const memberFromRow = (r: { user_id: string; email: string; display_name: string | null; role: Role; created_at: string }): Member => ({
+const memberFromRow = (r: { user_id: string; username: string; display_name: string | null; role: Role; created_at: string }): Member => ({
   userId: r.user_id,
-  email: r.email,
+  username: r.username,
   displayName: r.display_name,
   role: r.role,
   createdAt: r.created_at,
@@ -143,15 +150,14 @@ async function onSession(session: Session | null) {
   if (!session) {
     teardown();
     key = null;
-    return set({ phase: 'signedOut', session: null, userId: null, email: null, vault: null, me: null, entries: {}, updates: {}, messages: {}, members: [] });
+    return set({ phase: 'signedOut', session: null, userId: null, username: null, vault: null, me: null, entries: {}, updates: {}, messages: {}, members: [] });
   }
-  set({ session, userId: session.user.id, email: session.user.email || null });
+  set({ session, userId: session.user.id, username: String(session.user.user_metadata?.username || session.user.email?.split('@')[0] || '') || null });
   await findVault();
 }
 
 async function findVault() {
-  await supabase.rpc('accept_invites');
-  const { data: mem, error } = await supabase.from('members').select('vault_id, user_id, email, display_name, role, created_at').eq('user_id', state.userId!).limit(1);
+  const { data: mem, error } = await supabase.from('members').select('vault_id, user_id, username, display_name, role, created_at').eq('user_id', state.userId!).limit(1);
   if (error) return set({ error: error.message, phase: 'signedOut' });
   if (!mem || mem.length === 0) {
     const { data: exists } = await supabase.rpc('vault_exists');
@@ -170,15 +176,34 @@ async function findVault() {
   }
 }
 
-export async function sendCode(email: string) {
-  const { error } = await supabase.auth.signInWithOtp({ email: email.trim().toLowerCase(), options: { shouldCreateUser: true } });
+export async function vaultExists(): Promise<boolean> {
+  const { data, error } = await supabase.rpc('vault_exists');
   if (error) throw error;
+  return Boolean(data);
 }
 
-export async function verifyCode(email: string, token: string) {
-  const { data, error } = await supabase.auth.verifyOtp({ email: email.trim().toLowerCase(), token: token.trim(), type: 'email' });
-  if (error) throw error;
+export async function signIn(username: string, password: string) {
+  const { data, error } = await supabase.auth.signInWithPassword({ email: loginEmail(username), password });
+  if (error) throw new Error(/invalid/i.test(error.message) ? "That username and password don't match." : error.message);
   await onSession(data.session);
+}
+
+export async function registerOwner(setupCode: string, username: string, password: string) {
+  const { error } = await supabase.rpc('register_owner', { p_setup_code: setupCode, p_username: username, p_password: password });
+  if (error) throw error;
+  await signIn(username, password);
+}
+
+export async function joinWithInvite(code: string, username: string, password: string) {
+  const { error } = await supabase.rpc('join_with_invite', { p_code: code, p_username: username, p_password: password });
+  if (error) throw error;
+  await signIn(username, password);
+}
+
+export async function changePassword(password: string) {
+  if (password.length < 10) throw new Error('Use a password of at least 10 characters.');
+  const { error } = await supabase.auth.updateUser({ password });
+  if (error) throw error;
 }
 
 export async function signOut() {
@@ -188,11 +213,11 @@ export async function signOut() {
 
 // Vault creation and unlocking ----------------------------------------------
 
-export async function createVault(opts: { name: string; passphrase: string; displayName: string; setupCode?: string; seeds: { title: string; kind: Kind; summary?: string; stage?: EntryData['stage'] }[]; remember: boolean }) {
+export async function createVault(opts: { name: string; passphrase: string; displayName: string; seeds: { title: string; kind: Kind; summary?: string; stage?: EntryData['stage'] }[]; remember: boolean }) {
   const kdf = newKdf();
   const k = await deriveKey(opts.passphrase, kdf);
   const verifier = await makeVerifier(k);
-  const { data: vaultId, error } = await supabase.rpc('create_vault', { p_name: opts.name, p_kdf: kdf, p_verifier: verifier, p_display_name: opts.displayName, p_setup_code: opts.setupCode?.trim() || null });
+  const { data: vaultId, error } = await supabase.rpc('create_vault', { p_name: opts.name, p_kdf: kdf, p_verifier: verifier, p_display_name: opts.displayName });
   if (error) throw error;
   key = k;
   if (opts.remember) await saveKey(vaultId as string, k);
@@ -203,7 +228,7 @@ export async function createVault(opts: { name: string; passphrase: string; disp
 }
 
 async function findVaultAfterCreate(id: string, kdf: Kdf, verifier: Sealed, name: string) {
-  const { data: mem } = await supabase.from('members').select('vault_id, user_id, email, display_name, role, created_at').eq('vault_id', id).eq('user_id', state.userId!).single();
+  const { data: mem } = await supabase.from('members').select('vault_id, user_id, username, display_name, role, created_at').eq('vault_id', id).eq('user_id', state.userId!).single();
   set({ vault: { id, name, kdf, verifier }, me: mem ? memberFromRow(mem) : null });
   await loadAll();
 }
@@ -240,8 +265,8 @@ async function refreshAll() {
     supabase.from('entries').select('*').eq('vault_id', vid),
     supabase.from('updates').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(2000),
     supabase.from('messages').select('*').eq('vault_id', vid).order('created_at', { ascending: false }).limit(1500),
-    supabase.from('members').select('user_id, email, display_name, role, created_at').eq('vault_id', vid),
-    supabase.from('invites').select('email, role, created_at').eq('vault_id', vid),
+    supabase.from('members').select('user_id, username, display_name, role, created_at').eq('vault_id', vid),
+    supabase.from('invites').select('id, label, role, created_at, expires_at').eq('vault_id', vid).gt('expires_at', new Date().toISOString()),
     supabase.from('connector_tokens').select('id, label, created_at, last_used_at').eq('vault_id', vid),
   ]);
   const err = e.error || u.error || m.error || mem.error;
@@ -268,7 +293,7 @@ async function refreshAll() {
     messages,
     members,
     me,
-    invites: (inv.data || []).map((r) => ({ email: r.email, role: r.role as Role, createdAt: r.created_at })),
+    invites: (inv.data || []).map((r) => ({ id: r.id, label: r.label, role: r.role as Role, createdAt: r.created_at, expiresAt: r.expires_at })),
     tokens: (tok.data || []).map((r) => ({ id: r.id, label: r.label, createdAt: r.created_at, lastUsedAt: r.last_used_at })),
     error: null,
   });
@@ -439,16 +464,27 @@ export async function deleteMessage(id: string) {
 
 // People --------------------------------------------------------------------
 
-export async function invite(email: string, role: Role = 'member') {
-  const clean = email.trim().toLowerCase();
-  const { error } = await supabase.from('invites').insert({ vault_id: state.vault!.id, email: clean, role, invited_by: state.userId });
+// Makes a one-time invite code. Only its hash is kept, so show it once.
+export async function invite(label: string, role: Role = 'member'): Promise<string> {
+  const { data, error } = await supabase.rpc('create_invite', { p_vault: state.vault!.id, p_label: label.trim().slice(0, 40), p_role: role });
   if (error) throw error;
-  set((s) => ({ invites: [...s.invites, { email: clean, role, createdAt: new Date().toISOString() }] }));
+  await refreshInvites();
+  return data as string;
 }
 
-export async function cancelInvite(email: string) {
-  await supabase.from('invites').delete().eq('vault_id', state.vault!.id).eq('email', email);
-  set((s) => ({ invites: s.invites.filter((i) => i.email !== email) }));
+async function refreshInvites() {
+  const { data } = await supabase.from('invites').select('id, label, role, created_at, expires_at').eq('vault_id', state.vault!.id).gt('expires_at', new Date().toISOString());
+  set({ invites: (data || []).map((r) => ({ id: r.id, label: r.label, role: r.role as Role, createdAt: r.created_at, expiresAt: r.expires_at })) });
+}
+
+export async function cancelInvite(id: string) {
+  await supabase.from('invites').delete().eq('id', id);
+  set((s) => ({ invites: s.invites.filter((i) => i.id !== id) }));
+}
+
+export async function resetMemberPassword(userId: string, password: string) {
+  const { error } = await supabase.rpc('reset_member_password', { p_vault: state.vault!.id, p_user: userId, p_password: password });
+  if (error) throw error;
 }
 
 export async function removeMember(userId: string) {
@@ -521,5 +557,5 @@ export async function notify(kind: 'message' | 'entry', id: string) {
 export function nameOf(userId: string | null | undefined, members: Member[]): string {
   if (!userId) return 'Someone';
   const m = members.find((x) => x.userId === userId);
-  return m?.displayName || m?.email.split('@')[0] || 'Someone';
+  return m?.displayName || m?.username || 'Someone';
 }
