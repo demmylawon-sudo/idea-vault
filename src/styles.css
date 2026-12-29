@@ -364,9 +364,9 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
 .phone .addsheet .sw { display: flex; justify-content: space-between; align-items: center; background: #222623; padding: 10px; border-radius: 10px; font-size: 11px; color: #e8e4d8; }
 .phone .addsheet .sw i { width: 30px; height: 18px; border-radius: 9px; background: #3fbf5f; position: relative; }
 .phone .addsheet .sw i::after { content: ''; position: absolute; right: 2px; top: 2px; width: 14px; height: 14px; border-radius: 7px; background: #fff; }
-.phone .home { position: absolute; inset: 0; background: linear-gradient(160deg, #2a3a30, #10140f 60%, #2a1a10); padding: 54px 18px 0; display: grid; grid-template-columns: repeat(4, 1fr); align-content: start; gap: 16px 12px; z-index: 6; animation: fade 0.4s ease; }
+.phone .home { position: absolute; inset: 0; background: linear-gradient(160deg, #2a3a30, #10140f 60%, #2a1a10); padding: 54px 18px 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-content: start; gap: 16px 12px; z-index: 6; animation: fade 0.4s ease; }
 .phone .home .ic { aspect-ratio: 1; border-radius: 11px; background: rgba(255, 255, 255, 0.09); }
-.phone .home .ic.vault { background: none; overflow: visible; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.phone .home .ic.vault { background: none; overflow: visible; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
 .phone .home .ic.vault img { width: 100%; aspect-ratio: 1; border-radius: 11px; object-fit: cover; display: block; }
 .phone .home .ic.vault span { font-size: 8px; color: #fff; }
 @keyframes pop { from { transform: scale(0.85) translateY(10px); opacity: 0; } }
