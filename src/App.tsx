@@ -9,6 +9,10 @@ import { BuildingScreen, IdeasScreen, NewEntrySheet } from './screens/Lists';
 import { ItemScreen } from './screens/Item';
 import { ChatList, ChatThread, useUnread } from './screens/Chat';
 import { TeamScreen } from './screens/Team';
+import { InstallScreen } from './screens/Install';
+import { isStandalone } from './lib/platform';
+
+const installed = import.meta.env.DEV || isStandalone();
 
 const TABS = [
   { path: '/', label: 'Focus', icon: Sparkles },
@@ -20,6 +24,12 @@ const TABS = [
 
 export default function App() {
   const phase = useVault((s) => s.phase);
+  if (!installed) return (
+    <div className="app">
+      <InstallScreen />
+      <Toaster />
+    </div>
+  );
   return (
     <div className="app">
       {phase === 'boot' ? (

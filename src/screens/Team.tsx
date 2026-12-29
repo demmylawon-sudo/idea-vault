@@ -149,7 +149,7 @@ export function TeamScreen() {
         ))}
       </div>
       <p className="small muted">
-        New people join with a one-time invite code and pick their own username and password. Then they unlock with the vault passphrase. Give the code and the passphrase in person or on a call, never in a text or email.
+        New people join with a one time invite code and pick their own username and password. Then they unlock with the vault passphrase. Give the code and the passphrase in person or on a call, never in a text or email.
       </p>
 
       <div className="section">
@@ -284,8 +284,8 @@ export function TeamScreen() {
           <div className="stack">
             <h2>Their invite code</h2>
             <p className="sub small" style={{ margin: 0 }}>It works once, for 14 days. You won't see it again, so give it to them now, with the vault passphrase, in person or on a call.</p>
-            <div className="input code" style={{ textAlign: 'center', userSelect: 'all' }}>{inviteCode}</div>
-            <button className="btn secondary block" onClick={() => copyText(inviteCode).then(() => toast('Copied'))}>
+            <div className="codebox">{inviteCode.replace(/-/g, ' ')}</div>
+            <button className="btn secondary block" onClick={() => copyText(inviteCode.replace(/-/g, ' ')).then(() => toast('Copied'))}>
               <Copy size={16} /> Copy code
             </button>
             <p className="tiny muted" style={{ margin: 0 }}>They open the app, tap I have an invite code, and pick their own username and password.</p>
@@ -294,7 +294,7 @@ export function TeamScreen() {
         ) : (
         <div className="stack">
           <h2>Invite someone</h2>
-          <p className="sub small" style={{ margin: 0 }}>You get a one-time code to give them. They pick their own username and password, then need the vault passphrase from you to read anything.</p>
+          <p className="sub small" style={{ margin: 0 }}>You get a one time code to give them. They pick their own username and password, then need the vault passphrase from you to read anything.</p>
           <input className="input" placeholder="Their name, for example Tanaka" value={inviteName} onChange={(e) => setInviteName(e.target.value)} autoFocus />
           <div className="seg">
             <button className={inviteRole === 'member' ? 'on' : ''} onClick={() => setInviteRole('member')}>Member</button>
@@ -454,7 +454,7 @@ function PasswordSheet({ open, who, onClose }: { open: boolean; who: Member | nu
       <div className="stack">
         <h2>{who ? `New password for ${who.displayName || who.username}` : 'Change my password'}</h2>
         <p className="sub small" style={{ margin: 0 }}>
-          {who ? 'Use this if they forgot theirs. Tell them the new one in person, and they can change it after signing in.' : 'At least 10 characters. This is your sign-in password, not the vault passphrase.'}
+          {who ? 'Use this if they forgot theirs. Tell them the new one in person, and they can change it after signing in.' : 'At least 10 characters. This is the password you sign in with, not the vault passphrase.'}
         </p>
         <input className="input" type="password" autoComplete="new-password" placeholder="New password" value={pw} onChange={(e) => setPw(e.target.value)} autoFocus />
         <input className="input" type="password" autoComplete="new-password" placeholder="Type it again" value={pw2} onChange={(e) => setPw2(e.target.value)} />

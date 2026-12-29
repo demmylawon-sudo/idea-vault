@@ -1,5 +1,3 @@
-// Optional "keep unlocked on this phone": stores the non extractable CryptoKey
-// in IndexedDB. The raw key bytes can never be read back out of it.
 const DB = 'idea-vault-keys';
 const STORE = 'keys';
 
@@ -22,7 +20,6 @@ export async function saveKey(id: string, key: CryptoKey) {
       tx.onerror = () => rej(tx.error);
     });
   } catch {
-    /* some browsers refuse; the app simply asks for the passphrase next time */
   }
 }
 
@@ -50,6 +47,5 @@ export async function forgetKeys() {
       tx.onerror = () => res();
     });
   } catch {
-    /* nothing stored */
   }
 }

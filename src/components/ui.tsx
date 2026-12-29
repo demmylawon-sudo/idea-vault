@@ -1,7 +1,6 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { Member } from '../lib/types';
 
-// Router ------------------------------------------------------------------
 const routeListeners = new Set<() => void>();
 window.addEventListener('popstate', () => routeListeners.forEach((l) => l()));
 
@@ -26,7 +25,6 @@ export function usePath(): string {
   );
 }
 
-// Toast -------------------------------------------------------------------
 let toastMsg = '';
 const toastListeners = new Set<() => void>();
 let toastTimer: number | undefined;
@@ -55,8 +53,7 @@ export function Toaster() {
 }
 export const errText = (e: unknown) => (e instanceof Error ? e.message : typeof e === 'object' && e && 'message' in e ? String((e as { message: unknown }).message) : 'Something went wrong');
 
-// Avatars -----------------------------------------------------------------
-const AV_COLORS = ['#E8A93C', '#D9653B', '#7FBF8C', '#8DB3DC', '#C99BD9', '#E6C36A'];
+const AV_COLORS = ['#FF5A1F', '#DCAE4C', '#96C49B', '#93B0CB', '#D9A7C7', '#EDE6D4'];
 export function colorFor(id: string) {
   let h = 0;
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
@@ -76,23 +73,24 @@ export function Avatar({ member, userId, size }: { member?: Member | null; userI
   );
 }
 
-// Progress ----------------------------------------------------------------
 export function Ring({ value, size = 52, color }: { value: number; size?: number; color?: string }) {
   const r = size / 2 - 4;
   const c = 2 * Math.PI * r;
   return (
     <div className="ring" style={{ ['--size' as string]: `${size}px` }}>
       <svg width={size} height={size}>
-        <circle cx={size / 2} cy={size / 2} r={r} stroke="var(--card-2)" strokeWidth="5" fill="none" />
-        <circle cx={size / 2} cy={size / 2} r={r} stroke={color || 'var(--c, var(--accent))'} strokeWidth="5" fill="none" strokeLinecap="round" strokeDasharray={c} strokeDashoffset={c * (1 - value / 100)} style={{ transition: 'stroke-dashoffset 0.4s ease' }} />
+        <circle cx={size / 2} cy={size / 2} r={r} stroke="var(--card-2)" strokeWidth="3" fill="none" />
+        <circle cx={size / 2} cy={size / 2} r={r} stroke={color || 'var(--c, var(--accent))'} strokeWidth="3" fill="none" strokeLinecap="butt" strokeDasharray={c} strokeDashoffset={c * (1 - value / 100)} style={{ transition: 'stroke-dashoffset 0.4s ease' }} />
       </svg>
       <b>{value}%</b>
     </div>
   );
 }
 export const Bar = ({ value }: { value: number }) => (
-  <div className="bar">
-    <i style={{ width: `${value}%` }} />
+  <div className="bar" role="img" aria-label={`${value} percent`}>
+    {Array.from({ length: 10 }, (_, i) => (
+      <i key={i} className={i < Math.round(value / 10) ? 'on' : ''} />
+    ))}
   </div>
 );
 export const Dots = ({ n, of = 5 }: { n: number; of?: number }) => (
@@ -103,7 +101,6 @@ export const Dots = ({ n, of = 5 }: { n: number; of?: number }) => (
   </span>
 );
 
-// Sheet -------------------------------------------------------------------
 export function Sheet({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
   useEffect(() => {
     if (!open) return;
@@ -147,7 +144,6 @@ export function Empty({ title, children, icon }: { title: string; children?: Rea
   );
 }
 
-// Text with safe links ------------------------------------------------------
 const URL_RE = /(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]])/g;
 export function Linkify({ text }: { text: string }) {
   const parts = text.split(URL_RE);
@@ -184,7 +180,6 @@ export const hostOf = (u: string) => {
   }
 };
 
-// Time --------------------------------------------------------------------
 export function timeAgo(iso: string) {
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
   if (s < 60) return 'just now';

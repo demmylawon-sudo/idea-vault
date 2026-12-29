@@ -11,7 +11,6 @@ const Mark = () => (
   </div>
 );
 
-// Sign in with a username and password ---------------------------------------
 type Mode = 'signin' | 'join' | 'setup';
 
 export function SignIn() {
@@ -50,13 +49,13 @@ export function SignIn() {
     }
   }
 
-  const title = mode === 'signin' ? 'Our ideas, kept close.' : mode === 'join' ? 'Join the vault' : 'Set up the vault';
+  const title = mode === 'signin' ? <>Open the <em>vault.</em></> : mode === 'join' ? <>Join the <em>vault.</em></> : <>Set up the <em>vault.</em></>;
   const sub =
     mode === 'signin'
       ? 'This vault is invite only. Sign in with your username.'
       : mode === 'join'
         ? 'Enter the invite code you were given, then pick a username and password.'
-        : 'Enter the one-time setup code, then pick your username and password. You will be the owner.';
+        : 'Enter the one time setup code, then pick your username and password. You will be the owner.';
 
   return (
     <div className="center-screen">
@@ -68,7 +67,7 @@ export function SignIn() {
         {creating && (
           <label className="field">
             <span>{mode === 'join' ? 'Invite code' : 'Setup code'}</span>
-            <input className="input" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} autoCapitalize="characters" autoCorrect="off" spellCheck={false} autoComplete="off" placeholder="XXXX-XXXX-XXXX" />
+            <input className="input" value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} autoCapitalize="characters" autoCorrect="off" spellCheck={false} autoComplete="off" placeholder="XXXX XXXX XXXX" />
           </label>
         )}
         <label className="field">
@@ -112,7 +111,6 @@ export function SignIn() {
   );
 }
 
-// First run: create the vault -------------------------------------------------
 const SEEDS: { title: string; summary: string; building: boolean }[] = [
   { title: 'Yavo', summary: '', building: true },
   { title: 'Longday', summary: 'Yearly planner', building: true },
@@ -168,7 +166,7 @@ export function Setup() {
       {step === 0 && (
         <div className="stack">
           <div className="eyebrow">Step 1 of 3</div>
-          <h1>Set up your vault</h1>
+          <h1>Name the <em>vault.</em></h1>
           <p className="sub" style={{ margin: 0 }}>You are the first one here, so you will be its owner. Signed in as {username}.</p>
           <label className="field">
             <span>Your name, as the others will see it</span>
@@ -187,7 +185,7 @@ export function Setup() {
       {step === 1 && (
         <div className="stack">
           <div className="eyebrow">Step 2 of 3</div>
-          <h1>Choose the vault passphrase</h1>
+          <h1>Choose the <em>passphrase.</em></h1>
           <div className="banner">
             <ShieldCheck size={22} style={{ flex: 'none', color: 'var(--accent)' }} />
             <div className="small">
@@ -231,7 +229,7 @@ export function Setup() {
       {step === 2 && (
         <div className="stack">
           <div className="eyebrow">Step 3 of 3</div>
-          <h1>Bring in what you have</h1>
+          <h1>Bring in your <em>projects.</em></h1>
           <p className="sub" style={{ margin: 0 }}>Untick anything you don't want yet. Switch on the ones you are already building; the rest start as ideas.</p>
           <div className="card" style={{ padding: '4px 14px' }}>
             {seeds.map((s, i) => (
@@ -265,7 +263,6 @@ export function Setup() {
   );
 }
 
-// Unlock ----------------------------------------------------------------------
 export function Unlock() {
   const vault = useVault((s) => s.vault);
   const me = useVault((s) => s.me);
@@ -293,7 +290,7 @@ export function Unlock() {
     <div className="center-screen">
       <Mark />
       <div className="eyebrow">{vault?.name}</div>
-      <h1 style={{ marginBottom: 10 }}>{needsName ? "You're in" : 'Welcome back'}</h1>
+      <h1 style={{ marginBottom: 10 }}>{needsName ? <>You're <em>in.</em></> : <>Welcome <em>back.</em></>}</h1>
       <p className="sub" style={{ marginTop: 0, marginBottom: 24 }}>
         {needsName ? 'Enter the vault passphrase you were given in person to unlock everything.' : 'Enter the vault passphrase to unlock.'}
       </p>
@@ -323,7 +320,7 @@ export function NotInvited() {
   return (
     <div className="center-screen">
       <Mark />
-      <h1 style={{ marginBottom: 10 }}>Not in the vault</h1>
+      <h1 style={{ marginBottom: 10 }}>Not in the <em>vault.</em></h1>
       <p className="sub" style={{ marginTop: 0 }}>
         {username} isn't a member of this vault anymore. Ask an owner for a new invite code.
       </p>

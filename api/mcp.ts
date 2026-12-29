@@ -3,12 +3,6 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { randomUUID } from 'node:crypto';
 import { db } from './_db.js';
 
-// Idea Vault connector (Model Context Protocol, stateless HTTP).
-// Works with Claude (custom connector URL with the key in the path) and
-// Lovable (custom MCP server with a bearer token).
-// It can only see projects and ideas someone switched to "Claude can read".
-// Private items and all chat messages stay encrypted and out of reach.
-
 type Ctx = { client: SupabaseClient; key: string; label: string };
 type Json = Record<string, unknown>;
 
@@ -90,7 +84,6 @@ async function auth(req: VercelRequest, client: SupabaseClient): Promise<Ctx | n
   const fromHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const key = fromPath || fromHeader;
   if (!key || key.length < 20 || key.length > 200) return null;
-  // The database checks the key, and that its owner is still in the vault.
   const { data, error } = await client.rpc('mcp_call', { p_key: key, p_op: 'whoami', p_args: {} });
   if (error || !data) return null;
   return { client, key, label: String((data as Json).label || 'Connector') };
@@ -217,7 +210,7 @@ async function handleOne(ctx: Ctx, msg: Json): Promise<Json | null> {
   const params = (msg.params as Json) || {};
   const reply = (result: unknown) => ({ jsonrpc: '2.0', id, result });
   const fail = (code: number, message: string) => ({ jsonrpc: '2.0', id, error: { code, message } });
-  if (id === undefined || id === null) return null; // notification
+  if (id === undefined || id === null) return null;
 
   switch (method) {
     case 'initialize': {

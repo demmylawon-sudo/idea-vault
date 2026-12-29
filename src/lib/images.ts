@@ -17,7 +17,6 @@ async function shrink(file: File, max = 1600): Promise<{ bytes: Uint8Array<Array
   return { bytes: new Uint8Array(await blob.arrayBuffer()), w, h };
 }
 
-// Photos are shrunk, encrypted on the phone, then uploaded as opaque bytes.
 export async function uploadImage(key: CryptoKey | null, vaultId: string, file: File): Promise<ImageRef> {
   const { bytes, w, h } = await shrink(file);
   const path = `${vaultId}/${crypto.randomUUID()}`;

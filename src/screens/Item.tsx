@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Bot, ChevronLeft, ClipboardCopy, Hammer, ImagePlus, Link2, MessageCircle, MoreHorizontal, Pencil, Star, Trash2, TrendingUp, X } from 'lucide-react';
-import { addUpdate, deleteEntry, deleteUpdate, getKey, getState, nameOf, saveEntry, setOpen, useVault } from '../lib/store';
+import { addUpdate, deleteEntry, deleteUpdate, getKey, getState, nameOf, saveEntry, setOpen, useCatalog, useVault } from '../lib/store';
 import { MAX_FOCUS, score, STAGES, STATUSES, type Entry, type EntryData, type ImageRef, type Link, type UpdateNote } from '../lib/types';
 import { imageUrl, removeImage, uploadImage } from '../lib/images';
 import { Avatar, copyText, Empty, errText, goBack, hostOf, Linkify, navigate, Ring, safeUrl, Sheet, timeAgo, toast, Toggle } from '../components/ui';
@@ -9,6 +9,7 @@ import { claudeText } from '../lib/export';
 
 export function ItemScreen({ id }: { id: string }) {
   const e = useVault((s) => s.entries[id]);
+  const cat = useCatalog();
   const members = useVault((s) => s.members);
   const allUpdates = useVault((s) => s.updates);
   const messages = useVault((s) => s.messages);
@@ -80,8 +81,10 @@ export function ItemScreen({ id }: { id: string }) {
         </div>
       </div>
 
-      <div className="eyebrow">{isProject ? 'Project' : 'Idea'}</div>
-      <h1 style={{ fontSize: 30 }}>{d.title}</h1>
+      <div className="eyebrow">
+        {isProject ? 'Project' : 'Idea'} · Nº {cat.get(e.id)}
+      </div>
+      <h1 style={{ fontSize: 40 }}>{d.title}</h1>
       {d.summary && (
         <p className="sub" style={{ marginTop: 8, marginBottom: 0 }}>
           {d.summary}
@@ -89,11 +92,11 @@ export function ItemScreen({ id }: { id: string }) {
       )}
       <div className="row wrap" style={{ marginTop: 12, gap: 6 }}>
         {e.open ? (
-          <button className="badge sky" style={{ border: 0 }} onClick={() => setClaudeInfo(true)}>
+          <button className="badge sky" onClick={() => setClaudeInfo(true)}>
             <Bot size={13} /> Claude can read
           </button>
         ) : (
-          <button className="badge plain" style={{ border: 0 }} onClick={() => setClaudeInfo(true)}>
+          <button className="badge plain" onClick={() => setClaudeInfo(true)}>
             Encrypted
           </button>
         )}

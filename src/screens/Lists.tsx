@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowUpRight, Bot, Hammer, Lightbulb, Plus, Search, Star, TrendingUp } from 'lucide-react';
-import { createEntry, nameOf, useVault } from '../lib/store';
+import { createEntry, nameOf, useCatalog, useVault } from '../lib/store';
 import { blankEntry, score, STAGES, STATUSES, type Entry, type IdeaStatus, type Kind, type Stage } from '../lib/types';
 import { Avatar, Bar, Empty, errText, navigate, Sheet, timeAgo, toast, Toggle, safeUrl, hostOf } from '../components/ui';
 
@@ -10,7 +10,6 @@ function matches(e: Entry, q: string) {
   return [e.data.title, e.data.summary, e.data.notes, e.data.nextStep, ...e.data.tags].some((t) => t.toLowerCase().includes(s));
 }
 
-// Ideas ------------------------------------------------------------------------
 export function IdeasScreen() {
   const entries = useVault((s) => s.entries);
   const members = useVault((s) => s.members);
@@ -19,6 +18,7 @@ export function IdeasScreen() {
   const [q, setQ] = useState('');
   const [quick, setQuick] = useState('');
   const [searching, setSearching] = useState(false);
+  const cat = useCatalog();
 
   const ideas = useMemo(() => Object.values(entries).filter((e) => e.kind === 'idea' && !e.broken), [entries]);
   const counts = useMemo(() => {
@@ -53,7 +53,7 @@ export function IdeasScreen() {
       <div className="topbar">
         <div>
           <div className="eyebrow">Ideas</div>
-          <h1>Everything we thought of</h1>
+          <h1>Every idea, <em>kept.</em></h1>
         </div>
         <button className={`icon-btn ${searching ? 'on' : ''}`} onClick={() => { setSearching(!searching); setQ(''); }} aria-label="Search">
           <Search size={19} />
@@ -96,12 +96,13 @@ export function IdeasScreen() {
         <div className="list">
           {list.map((e) => (
             <button key={e.id} className="card tap" onClick={() => navigate(`/item/${e.id}`)}>
-              <div className="row between" style={{ alignItems: 'flex-start' }}>
-                <div className="card-title grow">{e.data.title}</div>
+              <div className="card-head">
+                <span className="catno">Nº <b>{cat.get(e.id)}</b></span>
                 <span className="badge accent" title="Impact versus effort">
-                  <TrendingUp size={13} /> {score(e.data)}
+                  <TrendingUp size={12} /> {score(e.data)}
                 </span>
               </div>
+              <div className="card-title">{e.data.title}</div>
               {e.data.summary && <div className="summary">{e.data.summary}</div>}
               <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
                 <span className="badge plain">{STATUSES.find((s) => s.id === e.data.status)?.label}</span>
@@ -127,11 +128,11 @@ export function IdeasScreen() {
   );
 }
 
-// Building ---------------------------------------------------------------------
 export function BuildingScreen({ onNew }: { onNew: () => void }) {
   const entries = useVault((s) => s.entries);
   const members = useVault((s) => s.members);
   const [stage, setStage] = useState<Stage | 'active'>('active');
+  const cat = useCatalog();
   const projects = useMemo(() => Object.values(entries).filter((e) => e.kind === 'project' && !e.broken), [entries]);
   const list = projects
     .filter((e) => (stage === 'active' ? e.data.stage !== 'paused' && e.data.stage !== 'live' : e.data.stage === stage))
@@ -143,7 +144,7 @@ export function BuildingScreen({ onNew }: { onNew: () => void }) {
       <div className="topbar">
         <div>
           <div className="eyebrow">Building</div>
-          <h1>What we're making</h1>
+          <h1>On the <em>bench.</em></h1>
         </div>
         <button className="icon-btn" onClick={onNew} aria-label="New project">
           <Plus size={20} />
@@ -170,12 +171,16 @@ export function BuildingScreen({ onNew }: { onNew: () => void }) {
             const owners = e.data.owners.map((id) => members.find((m) => m.userId === id)).filter(Boolean);
             return (
               <div key={e.id} className={`card tap stage-${e.data.stage} ${e.data.focus ? 'focus' : ''}`} onClick={() => navigate(`/item/${e.id}`)}>
+                <div className="card-head">
+                  <span className="catno">Nº <b>{cat.get(e.id)}</b></span>
+                  <span className="row" style={{ gap: 6 }}>
+                    {e.data.focus && <Star size={13} fill="var(--accent)" style={{ color: 'var(--accent)' }} />}
+                    <span className="badge" style={{ color: 'var(--c)' }}>{STAGES.find((s) => s.id === e.data.stage)?.label}</span>
+                  </span>
+                </div>
                 <div className="row between" style={{ alignItems: 'flex-start' }}>
                   <div className="grow">
-                    <div className="row" style={{ gap: 8 }}>
-                      {e.data.focus && <Star size={15} fill="var(--accent)" style={{ color: 'var(--accent)', flex: 'none' }} />}
-                      <div className="card-title ellipsis">{e.data.title}</div>
-                    </div>
+                    <div className="card-title">{e.data.title}</div>
                     {e.data.summary && <div className="summary">{e.data.summary}</div>}
                   </div>
                   {owners.length > 0 && (
@@ -190,18 +195,15 @@ export function BuildingScreen({ onNew }: { onNew: () => void }) {
                   <div className="grow">
                     <Bar value={e.data.progress} />
                   </div>
-                  <span className="small" style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>{e.data.progress}%</span>
+                  <span className="catno"><b>{e.data.progress}%</b></span>
                 </div>
                 {e.data.nextStep && (
                   <div className="small" style={{ marginTop: 8 }}>
-                    <span className="muted">Next: </span>
+                    <span className="catno">NEXT </span>
                     {e.data.nextStep}
                   </div>
                 )}
                 <div className="row wrap" style={{ marginTop: 10, gap: 6 }}>
-                  <span className="badge" style={{ background: 'color-mix(in srgb, var(--c) 15%, transparent)', color: 'var(--c)' }}>
-                    {STAGES.find((s) => s.id === e.data.stage)?.label}
-                  </span>
                   {e.open && (
                     <span className="badge sky">
                       <Bot size={13} /> Claude
@@ -223,7 +225,6 @@ export function BuildingScreen({ onNew }: { onNew: () => void }) {
   );
 }
 
-// New item sheet ---------------------------------------------------------------
 export function NewEntrySheet({ open, onClose, kind: initialKind }: { open: boolean; onClose: () => void; kind: Kind }) {
   const [kind, setKind] = useState<Kind>(initialKind);
   const [title, setTitle] = useState('');

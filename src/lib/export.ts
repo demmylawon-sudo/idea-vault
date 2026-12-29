@@ -1,7 +1,6 @@
 import { STAGES, STATUSES, type Entry, type Member, type UpdateNote } from './types';
 import { nameOf } from './store';
 
-// Plain text for pasting into Claude (or anywhere). Built on the phone from decrypted data.
 export function claudeText(e: Entry, notes: UpdateNote[], members: Member[]): string {
   const d = e.data;
   const lines: string[] = [];

@@ -2,8 +2,6 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import * as webpush from 'web-push';
 import { db, serverKey } from './_db.js';
 
-// Hands the phone the public half of the push key. The key pair is made on
-// first use and kept in the database, where only the server key can reach it.
 export default async function handler(_req: VercelRequest, res: VercelResponse) {
   const client = db();
   if (!client || !serverKey()) return res.status(503).json({ error: 'not configured' });

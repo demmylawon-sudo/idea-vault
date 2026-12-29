@@ -1,15 +1,11 @@
--- Idea Vault database schema
--- Paste this whole file into Supabase: SQL Editor > New query > Run.
--- Safe to run again if you change something.
 
 create extension if not exists pgcrypto;
 
--- One vault per deployment (the schema supports more later).
 create table if not exists public.vaults (
   id uuid primary key default gen_random_uuid(),
   name text not null check (char_length(name) between 1 and 80),
-  kdf jsonb not null,          -- {alg, hash, iterations, salt}: how phones turn the passphrase into a key
-  verifier jsonb not null,     -- {iv, ct}: lets a phone check the passphrase without the server knowing it
+  kdf jsonb not null,
+  verifier jsonb not null,
   created_by uuid not null references auth.users(id),
   created_at timestamptz not null default now()
 );
@@ -27,7 +23,7 @@ create table if not exists public.members (
 create table if not exists public.invites (
   id uuid primary key default gen_random_uuid(),
   vault_id uuid not null references public.vaults(id) on delete cascade,
-  code_sha256 text not null unique,          -- one-time invite code, hashed
+  code_sha256 text not null unique,
   label text check (label is null or char_length(label) <= 40),
   role text not null default 'member' check (role in ('owner','member')),
   invited_by uuid not null default auth.uid() references auth.users(id) on delete cascade,
@@ -35,12 +31,10 @@ create table if not exists public.invites (
   expires_at timestamptz not null default now() + interval '14 days'
 );
 
--- Ideas and projects. Everything a person types lives in ct, encrypted on the phone.
 create table if not exists public.entries (
   id uuid primary key,
   vault_id uuid not null references public.vaults(id) on delete cascade,
   kind text not null check (kind in ('idea','project')),
-  -- open = true means "Claude can read": stored as plain JSON so connectors can use it.
   open boolean not null default false,
   plain jsonb,
   iv text,
@@ -53,7 +47,6 @@ create table if not exists public.entries (
 );
 create index if not exists entries_vault_idx on public.entries(vault_id);
 
--- Progress notes on a project.
 create table if not exists public.updates (
   id uuid primary key,
   vault_id uuid not null references public.vaults(id) on delete cascade,
@@ -67,7 +60,6 @@ create table if not exists public.updates (
 );
 create index if not exists updates_entry_idx on public.updates(entry_id);
 
--- Chat. channel is 'general' or a project id.
 create table if not exists public.messages (
   id uuid primary key,
   vault_id uuid not null references public.vaults(id) on delete cascade,
@@ -88,7 +80,6 @@ create table if not exists public.push_subscriptions (
   created_at timestamptz not null default now()
 );
 
--- Connector keys for Claude and Lovable. Only a hash is stored; the key is shown once.
 create table if not exists public.connector_tokens (
   id uuid primary key default gen_random_uuid(),
   vault_id uuid not null references public.vaults(id) on delete cascade,
@@ -99,15 +90,11 @@ create table if not exists public.connector_tokens (
   last_used_at timestamptz
 );
 
--- Server only settings (setup code hash, server key hash, push keys). No policies: only database functions read it.
 create table if not exists public.app_secrets (
   key text primary key,
   value text not null
 );
 
--- Helpers ---------------------------------------------------------------
-
--- Access-rule helpers live in a schema the API doesn't expose, so they can't be called as endpoints.
 create schema if not exists private;
 revoke all on schema private from public, anon;
 grant usage on schema private to authenticated;
@@ -127,9 +114,6 @@ returns boolean language sql stable security definer set search_path = public as
   select exists (select 1 from public.vaults);
 $$;
 
--- Sign-up, invites, server and connector functions are further down, after the tables' rules.
-
--- Owners change roles; the last owner can't step down.
 create or replace function public.set_role(p_vault uuid, p_user uuid, p_role text)
 returns void language plpgsql security definer set search_path = public as $$
 begin
@@ -141,7 +125,6 @@ begin
   update public.members set role = p_role where vault_id = p_vault and user_id = p_user;
 end $$;
 
--- Owners remove people. Their push subscriptions go with them.
 create or replace function public.remove_member(p_vault uuid, p_user uuid)
 returns void language plpgsql security definer set search_path = public as $$
 begin
@@ -152,7 +135,6 @@ begin
   delete from public.connector_tokens where vault_id = p_vault and user_id = p_user;
 end $$;
 
--- Keep updated_at honest.
 create or replace function public.touch_entry()
 returns trigger language plpgsql set search_path = public as $$
 begin
@@ -165,8 +147,6 @@ begin
 end $$;
 drop trigger if exists entries_touch on public.entries;
 create trigger entries_touch before update on public.entries for each row execute function public.touch_entry();
-
--- Row level security ------------------------------------------------------
 
 alter table public.vaults enable row level security;
 alter table public.members enable row level security;
@@ -230,7 +210,6 @@ drop policy if exists tokens_own on public.connector_tokens;
 create policy tokens_own on public.connector_tokens for all to authenticated
   using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()) and private.is_member(vault_id));
 
--- Column level limits: members can only change their own display name.
 revoke update on public.members from authenticated, anon;
 grant update (display_name) on public.members to authenticated;
 revoke update on public.vaults from authenticated, anon;
@@ -252,7 +231,6 @@ grant execute on function private.is_member(uuid) to authenticated;
 grant execute on function private.is_owner(uuid) to authenticated;
 revoke execute on function public.touch_entry() from anon, authenticated, public;
 
--- Indexes for foreign keys and the lookups the access rules make.
 create index if not exists members_user_idx on public.members(user_id);
 create index if not exists vaults_created_by_idx on public.vaults(created_by);
 create index if not exists invites_invited_by_idx on public.invites(invited_by);
@@ -268,7 +246,6 @@ create index if not exists push_vault_idx on public.push_subscriptions(vault_id)
 create index if not exists tokens_vault_idx on public.connector_tokens(vault_id);
 create index if not exists tokens_user_idx on public.connector_tokens(user_id);
 
--- Live updates for the app.
 do $$ begin
   begin alter publication supabase_realtime add table public.entries; exception when others then null; end;
   begin alter publication supabase_realtime add table public.updates; exception when others then null; end;
@@ -279,7 +256,6 @@ alter table public.entries replica identity full;
 alter table public.messages replica identity full;
 alter table public.updates replica identity full;
 
--- Encrypted photo storage. Files are encrypted on the phone before upload.
 insert into storage.buckets (id, name, public) values ('vault-files', 'vault-files', false)
   on conflict (id) do nothing;
 
@@ -293,15 +269,11 @@ drop policy if exists vault_files_delete on storage.objects;
 create policy vault_files_delete on storage.objects for delete to authenticated
   using (bucket_id = 'vault-files' and private.is_member(((storage.foldername(name))[1])::uuid));
 
--- Older copies of this schema kept the helpers in public.
 drop function if exists public.is_member(uuid);
 drop function if exists public.is_owner(uuid);
 drop function if exists public.accept_invites();
 drop function if exists public.hook_before_user_created(jsonb);
 
--- Sign-up, invites, notifications and connectors -------------------------------
--- Accounts use a username and password. There is no email anywhere.
--- Helpers kept out of the API ---------------------------------------------
 create or replace function private.norm_code(t text) returns text language sql immutable set search_path = public as $$
   select upper(regexp_replace(coalesce(t, ''), '[^A-Za-z0-9]', '', 'g'));
 $$;
@@ -310,7 +282,6 @@ create or replace function private.login_email(p_username text) returns text lan
   select lower(trim(p_username)) || '@idea-vault.invalid';
 $$;
 
--- Accounts are only ever created here. A trigger on auth.users blocks every other way in.
 create or replace function private.make_login(p_username text, p_password text)
 returns uuid language plpgsql security definer set search_path = public, extensions as $$
 declare v_id uuid := gen_random_uuid(); v_user text := lower(trim(coalesce(p_username, ''))); v_email text;
@@ -353,13 +324,11 @@ revoke all on function private.norm_code(text), private.login_email(text), priva
 grant usage on schema private to supabase_auth_admin;
 grant execute on function private.signup_gate() to supabase_auth_admin;
 
--- Sign up and invites -----------------------------------------------------
 create or replace function public.vault_exists()
 returns boolean language sql stable security definer set search_path = public as $$
   select exists (select 1 from public.vaults);
 $$;
 
--- First owner: the one-time setup code makes the account. The vault comes next.
 create or replace function public.register_owner(p_setup_code text, p_username text, p_password text)
 returns void language plpgsql security definer set search_path = public, extensions as $$
 declare v_hash text; v_id uuid;
@@ -394,7 +363,6 @@ begin
   return v_id;
 end $$;
 
--- Owners make an invite code. It is shown once and works once.
 create or replace function public.create_invite(p_vault uuid, p_label text, p_role text default 'member')
 returns text language plpgsql security definer set search_path = public, extensions as $$
 declare v_alpha text := 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; v_bytes bytea := extensions.gen_random_bytes(12); v_code text := ''; i int;
@@ -424,7 +392,6 @@ begin
   delete from public.invites where id = v_inv.id;
 end $$;
 
--- Owners can set a new password for someone who forgot theirs.
 create or replace function public.reset_member_password(p_vault uuid, p_user uuid, p_password text)
 returns void language plpgsql security definer set search_path = public, extensions as $$
 begin
@@ -435,7 +402,6 @@ begin
   update auth.users set encrypted_password = extensions.crypt(p_password, extensions.gen_salt('bf', 10)), updated_at = now() where id = p_user;
 end $$;
 
--- Server functions (notifications). They need the server key Vercel holds. -----
 create or replace function public.push_targets(p_key text, p_vault uuid, p_exclude uuid)
 returns jsonb language plpgsql stable security definer set search_path = public as $$
 begin
@@ -465,7 +431,6 @@ begin
   return (select value from public.app_secrets where key = 'vapid_public');
 end $$;
 
--- Connector functions (Claude, Lovable). The connector key itself is the credential. ---
 create or replace function private.mcp_ctx(p_key text, out token_id uuid, out vault_id uuid, out user_id uuid, out label text)
 language plpgsql security definer set search_path = public, extensions as $$
 begin
@@ -518,7 +483,6 @@ begin
   raise exception 'unknown op';
 end $$;
 
--- Who can call what ---------------------------------------------------------
 revoke execute on function public.vault_exists(), public.register_owner(text, text, text), public.create_vault(text, jsonb, jsonb, text),
   public.create_invite(uuid, text, text), public.join_with_invite(text, text, text), public.reset_member_password(uuid, uuid, text),
   public.push_targets(text, uuid, uuid), public.push_drop(text, text), public.push_vapid(text, text, text), public.mcp_call(text, text, jsonb)

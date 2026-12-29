@@ -1,19 +1,21 @@
-// Renders the app icons from one SVG. Run: npm run icons
 import sharp from 'sharp';
 import { mkdirSync } from 'node:fs';
 
 const mark = (pad, bg = true) => `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  ${bg ? '<rect width="512" height="512" fill="#100E0B"/>' : ''}
+  ${bg ? '<rect width="512" height="512" fill="#0B0E0C"/>' : ''}
   <g transform="translate(${pad} ${pad}) scale(${(512 - pad * 2) / 512})">
-    <circle cx="256" cy="256" r="168" fill="none" stroke="#E8A93C" stroke-width="34"/>
-    <circle cx="256" cy="256" r="112" fill="#E8A93C"/>
-    <g stroke="#100E0B" stroke-width="22" stroke-linecap="round">
-      <line x1="256" y1="196" x2="256" y2="316"/>
-      <line x1="196" y1="256" x2="316" y2="256"/>
+    <rect x="86" y="86" width="340" height="340" rx="30" fill="none" stroke="#EDE6D4" stroke-width="26"/>
+    <rect x="62" y="156" width="34" height="44" rx="6" fill="#EDE6D4"/>
+    <rect x="62" y="312" width="34" height="44" rx="6" fill="#EDE6D4"/>
+    <circle cx="256" cy="256" r="104" fill="#FF5A1F"/>
+    <g stroke="#0B0E0C" stroke-width="18" stroke-linecap="square">
+      <line x1="256" y1="168" x2="256" y2="206"/>
+      <line x1="256" y1="306" x2="256" y2="344"/>
+      <line x1="168" y1="256" x2="206" y2="256"/>
+      <line x1="306" y1="256" x2="344" y2="256"/>
     </g>
-    <circle cx="256" cy="256" r="26" fill="#100E0B"/>
-    <rect x="243" y="62" width="26" height="40" rx="8" fill="#D9653B"/>
+    <circle cx="256" cy="256" r="34" fill="#0B0E0C"/>
   </g>
 </svg>`;
 

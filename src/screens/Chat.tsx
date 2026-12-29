@@ -60,7 +60,7 @@ export function ChatList() {
       <div className="topbar">
         <div>
           <div className="eyebrow">Chat</div>
-          <h1>Between us</h1>
+          <h1>Between <em>us.</em></h1>
         </div>
       </div>
       <div className="banner" style={{ marginBottom: 16 }}>

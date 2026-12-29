@@ -4,9 +4,6 @@ import { db, serverKey } from './_db.js';
 
 type Target = { vapid_public: string | null; vapid_private: string | null; subs: { endpoint: string; p256dh: string; auth: string }[] };
 
-// Sends a push to everyone else in the vault after a message or a new idea.
-// The server can't read the content (it's encrypted), so the notification
-// only says who did what.
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).end();
   const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
@@ -22,7 +19,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const { kind, id } = (typeof req.body === 'string' ? JSON.parse(req.body) : req.body) || {};
   if (!['message', 'entry'].includes(kind) || typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).end();
 
-  // Read as the person, so the access rules decide what they can see.
   const table = kind === 'message' ? 'messages' : 'entries';
   const actorCol = kind === 'message' ? 'sender' : 'created_by';
   const { data: row } = await asUser.from(table).select(`vault_id, created_at, ${actorCol}, ${kind === 'message' ? 'channel' : 'kind'}`).eq('id', id).single();

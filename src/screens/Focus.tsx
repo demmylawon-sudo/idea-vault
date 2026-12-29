@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
-import { ArrowUpRight, Lightbulb, MessageCircle, Plus, Star, TrendingUp } from 'lucide-react';
-import { nameOf, useVault } from '../lib/store';
+import { ArrowUpRight, Lightbulb, MessageCircle, Plus, TrendingUp } from 'lucide-react';
+import { nameOf, useCatalog, useVault } from '../lib/store';
 import { MAX_FOCUS, score, STAGES, type Entry } from '../lib/types';
-import { Avatar, Dots, Empty, navigate, Ring, timeAgo, useNow, safeUrl } from '../components/ui';
+import { Avatar, Bar, Dots, Empty, navigate, timeAgo, useNow, safeUrl } from '../components/ui';
 
 function greeting() {
   const h = new Date().getHours();
@@ -41,36 +41,42 @@ export function FocusScreen({ onNew }: { onNew: () => void }) {
   }, [updates, entries, messages, members, all]);
 
   const firstName = (me?.displayName || '').split(' ')[0];
+  const cat = useCatalog();
+
+  const today = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 
   return (
     <div className="screen">
-      <div className="topbar">
-        <div>
-          <div className="eyebrow">{vault?.name}</div>
+      <header className="masthead">
+        <div className="mast-top">
+          <b>{vault?.name}</b>
+          <span>{today}</span>
+        </div>
+        <div className="row between" style={{ alignItems: 'flex-end' }}>
           <h1>
             {greeting()}
-            {firstName ? `, ${firstName}` : ''}
+            {firstName ? ',' : '.'}
+            {firstName && <em>{firstName}.</em>}
           </h1>
+          <button className="icon-btn" onClick={onNew} aria-label="New idea">
+            <Plus size={20} />
+          </button>
         </div>
-        <button className="icon-btn" onClick={onNew} aria-label="New idea">
-          <Plus size={20} />
-        </button>
-      </div>
-
-      <div className="kv" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
-        <button className="card tap" onClick={() => navigate('/building')}>
-          <div className="label tiny muted">Building</div>
-          <div className="display" style={{ fontSize: 26 }}>{building.length}</div>
-        </button>
-        <button className="card tap" onClick={() => navigate('/ideas')}>
-          <div className="label tiny muted">Live ideas</div>
-          <div className="display" style={{ fontSize: 26 }}>{ideas.length}</div>
-        </button>
-        <button className="card tap" onClick={() => navigate('/building')}>
-          <div className="label tiny muted">Shipped</div>
-          <div className="display" style={{ fontSize: 26 }}>{all.filter((e) => e.kind === 'project' && e.data.stage === 'live').length}</div>
-        </button>
-      </div>
+        <div className="ledger">
+          <button onClick={() => navigate('/building')}>
+            <b>{String(building.length).padStart(2, '0')}</b>
+            <span>Building</span>
+          </button>
+          <button onClick={() => navigate('/ideas')}>
+            <b>{String(ideas.length).padStart(2, '0')}</b>
+            <span>Live ideas</span>
+          </button>
+          <button onClick={() => navigate('/building')}>
+            <b>{String(all.filter((e) => e.kind === 'project' && e.data.stage === 'live').length).padStart(2, '0')}</b>
+            <span>Shipped</span>
+          </button>
+        </div>
+      </header>
 
       <div className="section">
         <div className="section-head">
@@ -79,25 +85,19 @@ export function FocusScreen({ onNew }: { onNew: () => void }) {
             {focus.length} of {MAX_FOCUS}
           </span>
         </div>
-        {focus.length === 0 ? (
-          <div className="card">
-            <div className="row" style={{ alignItems: 'flex-start' }}>
-              <Star size={20} style={{ color: 'var(--accent)', flex: 'none', marginTop: 2 }} />
-              <div className="small sub">
-                Too many ideas at once is the enemy. Star up to {MAX_FOCUS} projects to make them what the two of you work on right now. Open a project and tap the star.
-              </div>
-            </div>
-            <button className="btn secondary sm" style={{ marginTop: 12 }} onClick={() => navigate('/building')}>
-              Pick from projects
+        <div className="list">
+          {focus.map((e, n) => (
+            <FocusCard key={e.id} e={e} n={n + 1} />
+          ))}
+          {Array.from({ length: MAX_FOCUS - focus.length }, (_, n) => (
+            <button key={n} className="slot" onClick={() => navigate('/building')}>
+              <span className="num">{focus.length + n + 1}</span>
+              <span className="small">
+                {focus.length === 0 && n === 0 ? `Open slot. Star up to ${MAX_FOCUS} projects to make them what you both work on right now.` : 'Open slot. Star a project to fill it.'}
+              </span>
             </button>
-          </div>
-        ) : (
-          <div className="list">
-            {focus.map((e) => (
-              <FocusCard key={e.id} e={e} />
-            ))}
-          </div>
-        )}
+          ))}
+        </div>
       </div>
 
       {topIdeas.length > 0 && (
@@ -109,12 +109,13 @@ export function FocusScreen({ onNew }: { onNew: () => void }) {
           <div className="list">
             {topIdeas.map((e) => (
               <button key={e.id} className="card tap" onClick={() => navigate(`/item/${e.id}`)}>
-                <div className="row between">
-                  <div className="card-title grow ellipsis">{e.data.title}</div>
+                <div className="card-head">
+                  <span className="catno">Nº <b>{cat.get(e.id)}</b></span>
                   <span className="badge accent">
-                    <TrendingUp size={13} /> {score(e.data)}
+                    <TrendingUp size={12} /> {score(e.data)}
                   </span>
                 </div>
+                <div className="card-title">{e.data.title}</div>
                 {e.data.summary && <div className="summary">{e.data.summary}</div>}
                 <div className="row small muted" style={{ marginTop: 10, gap: 14 }}>
                   <span className="row" style={{ gap: 6 }}>Impact <Dots n={e.data.impact} /></span>
@@ -138,13 +139,13 @@ export function FocusScreen({ onNew }: { onNew: () => void }) {
           <div className="card" style={{ padding: '4px 14px' }}>
             {activity.map((a) => (
               <button key={a.id + a.icon} className="setting" style={{ width: '100%', background: 'none', border: 0, borderBottom: '1px solid var(--line)', textAlign: 'left', color: 'inherit' }} onClick={() => navigate(a.to)}>
-                <span className="pin" style={{ width: 30, height: 30, borderRadius: 9, background: 'var(--card-2)', display: 'grid', placeItems: 'center', color: 'var(--accent)', flex: 'none' }}>
+                <span className="pin" style={{ width: 30, height: 30, borderRadius: 4, border: '1px solid var(--line-2)', display: 'grid', placeItems: 'center', color: 'var(--accent)', flex: 'none' }}>
                   {a.icon === 'msg' ? <MessageCircle size={15} /> : a.icon === 'update' ? <TrendingUp size={15} /> : <Lightbulb size={15} />}
                 </span>
                 <div className="grow small">
                   <b>{a.who}</b> <span className="sub">{a.text}</span>
                 </div>
-                <span className="tiny muted">{timeAgo(a.at)}</span>
+                <span className="catno">{timeAgo(a.at)}</span>
               </button>
             ))}
           </div>
@@ -154,17 +155,22 @@ export function FocusScreen({ onNew }: { onNew: () => void }) {
   );
 }
 
-function FocusCard({ e }: { e: Entry }) {
+function FocusCard({ e, n }: { e: Entry; n: number }) {
   const members = useVault((s) => s.members);
+  const cat = useCatalog();
   const owners = e.data.owners.map((id) => members.find((m) => m.userId === id)).filter(Boolean);
   const live = safeUrl(e.data.liveUrl);
   return (
     <div className={`card focus stage-${e.data.stage}`} onClick={() => navigate(`/item/${e.id}`)} style={{ cursor: 'pointer' }}>
+      <div className="card-head">
+        <span className="catno">Nº <b>{cat.get(e.id)}</b></span>
+        <span className="badge" style={{ color: 'var(--c)' }}>{STAGES.find((s) => s.id === e.data.stage)?.label}</span>
+      </div>
       <div className="row" style={{ alignItems: 'flex-start', gap: 14 }}>
-        <Ring value={e.data.progress} />
+        <span className="slotnum">{n}</span>
         <div className="grow">
-          <div className="row between">
-            <div className="card-title ellipsis">{e.data.title}</div>
+          <div className="row between" style={{ alignItems: 'flex-start' }}>
+            <div className="card-title">{e.data.title}</div>
             {owners.length > 0 && (
               <span className="avatars">
                 {owners.map((m) => (
@@ -173,19 +179,22 @@ function FocusCard({ e }: { e: Entry }) {
               </span>
             )}
           </div>
-          <div className="small muted" style={{ marginTop: 2 }}>
-            {STAGES.find((s) => s.id === e.data.stage)?.label}
-          </div>
           {e.data.nextStep && (
             <div className="small" style={{ marginTop: 8 }}>
-              <span className="muted">Next: </span>
+              <span className="catno">NEXT </span>
               {e.data.nextStep}
             </div>
           )}
+          <div className="row" style={{ marginTop: 12, gap: 10 }}>
+            <div className="grow">
+              <Bar value={e.data.progress} />
+            </div>
+            <span className="catno"><b>{e.data.progress}%</b></span>
+          </div>
         </div>
       </div>
       {live && (
-        <a className="btn secondary sm" style={{ marginTop: 12 }} href={live} target="_blank" rel="noopener noreferrer" onClick={(ev) => ev.stopPropagation()}>
+        <a className="btn secondary sm" style={{ marginTop: 14 }} href={live} target="_blank" rel="noopener noreferrer" onClick={(ev) => ev.stopPropagation()}>
           Open it <ArrowUpRight size={15} />
         </a>
       )}

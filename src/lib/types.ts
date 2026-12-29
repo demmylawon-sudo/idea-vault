@@ -6,35 +6,34 @@ export type Stage = 'planning' | 'building' | 'testing' | 'live' | 'paused';
 export type Link = { label: string; url: string };
 export type ImageRef = { path: string; w: number; h: number; iv: string };
 
-// What lives inside the encrypted body of an idea or project.
 export type EntryData = {
   title: string;
   summary: string;
   notes: string;
   tags: string[];
-  status: IdeaStatus; // ideas
-  stage: Stage; // projects
-  impact: number; // 1 to 5
-  effort: number; // 1 to 5
-  focus: boolean; // one of the few things we're working on right now
-  progress: number; // 0 to 100
+  status: IdeaStatus;
+  stage: Stage;
+  impact: number;
+  effort: number;
+  focus: boolean;
+  progress: number;
   nextStep: string;
   liveUrl: string;
   links: Link[];
-  owners: string[]; // user ids
+  owners: string[];
   images: ImageRef[];
 };
 
 export type Entry = {
   id: string;
   kind: Kind;
-  open: boolean; // Claude can read
+  open: boolean;
   data: EntryData;
   createdBy: string;
   updatedBy: string | null;
   createdAt: string;
   updatedAt: string;
-  broken?: boolean; // could not decrypt
+  broken?: boolean;
 };
 
 export type UpdateNote = {
@@ -110,7 +109,6 @@ export function blankEntry(partial: Partial<EntryData> = {}): EntryData {
   };
 }
 
-// Higher is better: worth a lot, costs little.
 export function score(d: EntryData): number {
   return d.impact * 2 - d.effort + (d.status === 'exploring' ? 1 : 0);
 }

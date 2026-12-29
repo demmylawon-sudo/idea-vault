@@ -1,7 +1,3 @@
-// All encryption happens here, on the phone. The server only ever sees iv + ct.
-// Key: PBKDF2 (SHA-256) from the vault passphrase, then AES-GCM 256.
-// Each record is bound to its table and id (additional data), so ciphertext
-// can't be moved from one row to another without failing to decrypt.
 
 export type Kdf = { alg: 'PBKDF2'; hash: 'SHA-256'; iterations: number; salt: string; v: 1 };
 export type Sealed = { iv: string; ct: string };
@@ -38,7 +34,7 @@ export async function deriveKey(passphrase: string, kdf: Kdf): Promise<CryptoKey
     { name: 'PBKDF2', hash: kdf.hash, iterations: kdf.iterations, salt: unb64(kdf.salt) },
     base,
     { name: 'AES-GCM', length: 256 },
-    false, // never extractable: the raw key can't be read back out, even by the app
+    false,
     ['encrypt', 'decrypt'],
   );
 }
@@ -63,7 +59,6 @@ export async function open<T>(key: CryptoKey, sealed: Sealed, aad: string): Prom
   return JSON.parse(dec.decode(pt)) as T;
 }
 
-
 export async function makeVerifier(key: CryptoKey): Promise<Sealed> {
   return seal(key, VERIFIER_TEXT, 'verifier');
 }
@@ -76,7 +71,6 @@ export async function checkVerifier(key: CryptoKey, v: Sealed): Promise<boolean>
   }
 }
 
-// Connector keys: random, shown once, only the SHA-256 hash is stored.
 export function newConnectorKey(): string {
   const u = randomBytes(32);
   return 'iv_' + b64(u).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -86,7 +80,6 @@ export async function sha256Hex(s: string): Promise<string> {
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// Passphrase helpers -------------------------------------------------------
 import { WORDS } from './words';
 
 export function suggestPassphrase(n = 6): string {
@@ -97,7 +90,6 @@ export function suggestPassphrase(n = 6): string {
   return out.join(' ');
 }
 
-// Rough strength in bits, for the meter only.
 export function passphraseBits(p: string): number {
   if (!p) return 0;
   const words = p.trim().split(/\s+/);

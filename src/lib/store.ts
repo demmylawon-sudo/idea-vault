@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import type { RealtimeChannel, Session } from '@supabase/supabase-js';
 import { supabase, configured } from './supabase';
 import { checkVerifier, deriveKey, makeVerifier, newKdf, open, seal, newConnectorKey, sha256Hex, type Kdf, type Sealed } from './crypto';
@@ -7,8 +7,6 @@ import { blankEntry, type Entry, type EntryData, type Invite, type Kind, type Me
 
 export type Phase = 'boot' | 'unconfigured' | 'signedOut' | 'setup' | 'notInvited' | 'locked' | 'loading' | 'ready';
 
-// Sign-in uses a username. Supabase wants an email shape, so each username maps to
-// an address on a reserved domain that can never receive mail. Nobody sees it.
 const LOGIN_DOMAIN = 'idea-vault.invalid';
 const loginEmail = (username: string) => `${username.trim().toLowerCase()}@${LOGIN_DOMAIN}`;
 export const cleanUsername = (u: string) => u.trim().toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 20);
@@ -72,8 +70,6 @@ export function useVault<T>(pick: (s: State) => T): T {
 export const getState = () => state;
 export const getKey = () => key;
 
-// Rows --------------------------------------------------------------------
-
 type EntryRow = { id: string; vault_id: string; kind: Kind; open: boolean; plain: Partial<EntryData> | null; iv: string | null; ct: string | null; created_by: string; updated_by: string | null; created_at: string; updated_at: string };
 type UpdateRow = { id: string; vault_id: string; entry_id: string; plain: { text: string; progress?: number; via?: string } | null; iv: string | null; ct: string | null; created_by: string; created_at: string };
 type MessageRow = { id: string; vault_id: string; channel: string; iv: string; ct: string; sender: string; created_at: string };
@@ -127,8 +123,6 @@ const memberFromRow = (r: { user_id: string; username: string; display_name: str
   role: r.role,
   createdAt: r.created_at,
 });
-
-// Boot and auth -------------------------------------------------------------
 
 export async function boot() {
   if (!configured) return set({ phase: 'unconfigured' });
@@ -211,8 +205,6 @@ export async function signOut() {
   await supabase.auth.signOut();
 }
 
-// Vault creation and unlocking ----------------------------------------------
-
 export async function createVault(opts: { name: string; passphrase: string; displayName: string; seeds: { title: string; kind: Kind; summary?: string; stage?: EntryData['stage'] }[]; remember: boolean }) {
   const kdf = newKdf();
   const k = await deriveKey(opts.passphrase, kdf);
@@ -250,8 +242,6 @@ export async function lock() {
   set({ phase: 'locked', entries: {}, updates: {}, messages: {} });
 }
 
-// Loading -------------------------------------------------------------------
-
 async function loadAll() {
   set({ phase: 'loading' });
   await refreshAll();
@@ -283,7 +273,6 @@ async function refreshAll() {
   const members = (mem.data || []).map(memberFromRow);
   const me = members.find((x) => x.userId === state.userId) || state.me;
   if (!me) {
-    // We were removed from the vault.
     await lock();
     return set({ phase: 'notInvited' });
   }
@@ -353,8 +342,6 @@ function dropEntry(id: string) {
   });
 }
 
-// Writes --------------------------------------------------------------------
-
 async function body(id: string, data: EntryData, openToClaude: boolean) {
   if (openToClaude) return { open: true, plain: data, iv: null, ct: null };
   const s = await seal(key!, data, `entries:${id}`);
@@ -398,7 +385,6 @@ export async function deleteEntry(id: string) {
   }
 }
 
-// Switch "Claude can read" on or off. Progress notes move with the project.
 export async function setOpen(id: string, openToClaude: boolean) {
   const cur = state.entries[id];
   if (!cur || cur.open === openToClaude) return;
@@ -462,9 +448,6 @@ export async function deleteMessage(id: string) {
   await supabase.from('messages').delete().eq('id', id);
 }
 
-// People --------------------------------------------------------------------
-
-// Makes a one-time invite code. Only its hash is kept, so show it once.
 export async function invite(label: string, role: Role = 'member'): Promise<string> {
   const { data, error } = await supabase.rpc('create_invite', { p_vault: state.vault!.id, p_label: label.trim().slice(0, 40), p_role: role });
   if (error) throw error;
@@ -514,8 +497,6 @@ export async function renameVault(name: string) {
   set((s) => ({ vault: s.vault ? { ...s.vault, name: clean } : s.vault }));
 }
 
-// Connectors (Claude, Lovable) ---------------------------------------------
-
 export async function createConnectorKey(label: string): Promise<string> {
   const k = newConnectorKey();
   const hash = await sha256Hex(k);
@@ -535,8 +516,6 @@ export async function revokeConnectorKey(id: string) {
   set((s) => ({ tokens: s.tokens.filter((t) => t.id !== id) }));
 }
 
-// Notifications ---------------------------------------------------------------
-
 export async function notify(kind: 'message' | 'entry', id: string) {
   try {
     const token = (await supabase.auth.getSession()).data.session?.access_token;
@@ -548,14 +527,22 @@ export async function notify(kind: 'message' | 'entry', id: string) {
       keepalive: true,
     });
   } catch {
-    /* notifications are best effort */
   }
 }
-
-// Helpers for screens ---------------------------------------------------------
 
 export function nameOf(userId: string | null | undefined, members: Member[]): string {
   if (!userId) return 'Someone';
   const m = members.find((x) => x.userId === userId);
   return m?.displayName || m?.username || 'Someone';
+}
+
+export function useCatalog() {
+  const entries = useVault((s) => s.entries);
+  return useMemo(() => {
+    const m = new Map<string, string>();
+    Object.values(entries)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .forEach((e, i) => m.set(e.id, String(i + 1).padStart(3, '0')));
+    return m;
+  }, [entries]);
 }
