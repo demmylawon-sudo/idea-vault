@@ -38,7 +38,6 @@ export type Platform = 'ios-safari' | 'ios-other' | 'ios-inapp' | 'android' | 'd
 
 export function detectPlatform(): { platform: Platform; modernSafari: boolean } {
   const ua = navigator.userAgent;
-  if (location.search.includes('as=ios')) return { platform: 'ios-safari', modernSafari: true };
   const ios = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const inApp = /FBAN|FBAV|Instagram|WhatsApp|Snapchat|TikTok|musical_ly|Twitter|LinkedInApp|Line\/|GSA\/|MicroMessenger/.test(ua);
   if (ios) {
